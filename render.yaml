@@ -3,7 +3,10 @@ services:
     name: stock-screener
     runtime: python
     plan: starter
-    buildCommand: npm ci --prefix frontend && npm run build --prefix frontend && pip install -r requirements.txt
+    # Build tools get no access to the runtime secrets
+    buildCommand: >-
+      env -u TSE_ADMIN_PASSWORD -u TSE_JWT_SECRET -u TELEGRAM_BOT_TOKEN -u SLACK_WEBHOOK_URL
+      sh -c 'npm ci --prefix frontend && npm run build --prefix frontend && pip install -r requirements.txt'
     startCommand: uvicorn backend.main:app --host 0.0.0.0 --port $PORT --workers 1 --no-proxy-headers
     healthCheckPath: /api/v1/health
     envVars:
