@@ -26,6 +26,25 @@ The analysis engine remains in `src/stock_screener/`; the UI no longer depends o
 | `price_target.py` / `profit_target.py` | Fibonacci zones, support/resistance, and profit calculators. |
 | `auth.py` / `jwt_auth.py` / `db.py` / `user_store.py` | bcrypt credentials, JWT sessions, rate-limited login, and SQLite persistence. |
 
+## How results are calculated
+
+- **Signals** come from finished sessions only. Today's bar counts from 16:00
+  JST, once the 15:30 close has reached the data provider. A signal marked
+  *Fresh* (`is_latest`) fired on the last finished session; only fresh BUY
+  signals get a position plan.
+- **Alerts** contain fresh signals only. The auto-scan and `alert --daemon` send
+  each signal once per channel and retry a channel that failed.
+- **Position size** is the smaller of what the risk rule and the capital allow,
+  and can be 0. TSE trades most shares in lots of 100; sizes are **not** rounded
+  to lots.
+- **Backtests** fill at the next open, can stop out on the entry bar, assume the
+  stop comes first when one bar touches both stop and target, charge commission
+  and slippage on both sides, and count the holding limit in calendar days.
+- **Weekly confirmation** uses only weeks that were complete on the signal date.
+
+This is a research tool, not investment advice. Data comes from Yahoo Finance
+through `yfinance` and can be late or wrong.
+
 ## Project structure
 
 ```text
@@ -60,7 +79,8 @@ stock-screener/
 python3 -m venv .venv
 source .venv/bin/activate          # macOS/Linux
 # .venv\\Scripts\\activate         # Windows
-pip install -r requirements.txt
+pip install -r requirements.txt    # exact versions, checked by hash
+pip install -e ".[dev]"            # pytest, ruff and httpx, for development
 cp .env.example .env
 uvicorn backend.main:app --reload --port 8000 --no-proxy-headers
 ```
@@ -133,7 +153,9 @@ network(s) that are allowed to supply it. External alert delivery and channel
 tests require the persisted `can_send_alerts` capability. The bootstrap admin
 receives it; existing installations can grant or revoke it with
 `python -m src.stock_screener.auth grant-alerts <username>` or
-`revoke-alerts <username>`. Startup revokes the old example bootstrap
+`revoke-alerts <username>`. After 20 failed logins in 15 minutes an account
+accepts sign-ins only from addresses that signed in during the last 90 days;
+`unlock <username>` lifts that at once. Startup revokes the old example bootstrap
 password if it is still present; use the CLI to set a replacement password.
 
 Auto-scan settings are consumed by the single-worker scheduler started with
@@ -212,9 +234,13 @@ ruff check backend src tests
 # Frontend production build
 npm run build --prefix frontend
 
-# CI also runs the Python tests/lint and a high-severity npm audit
+# After changing dependencies in pyproject.toml
+uv pip compile pyproject.toml --universal --python-version 3.12 --generate-hashes -o requirements.txt
 ```
+
+CI runs the same checks plus a high-severity npm audit, each only when files it
+covers have changed.
 
 ## License
 
-MIT
+[MIT](LICENSE)

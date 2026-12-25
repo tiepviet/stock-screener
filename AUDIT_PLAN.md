@@ -4,7 +4,7 @@
 **Baseline:** `f36dd9a` (`main` / `origin/main`)
 **Reviewed artifact:** current dirty working tree, including untracked migration files
 **Overall status:** **BLOCKED for public production release**
-**Production-readiness score:** **45/100** (up from 40/100 after the remediation commits on this branch)
+**Update 2026-12-25:** branch `fix/audit-blockers` closes the calculation, alert and portfolio findings; see section 13 for what is left. Sections 2 and 3 describe the original audit.
 
 This document records the consolidated audit, verified findings, remediation order, and release gates for the FastAPI + React migration. It is a plan and evidence record, not a claim that the listed defects are fixed.
 
@@ -94,7 +94,8 @@ Revoking a known placeholder bootstrap password used to rotate the account to an
 
 ### R-002: Python test dependency is undeclared
 
-**Status:** Resolved for CI in `audit/fastapi-react-migration`
+**Status:** Resolved in `fix/audit-blockers`. README installs `.[dev]` for tests.
+
 **Severity:** P1
 **Evidence:** API tests import `fastapi.testclient.TestClient`. `httpx>=0.27.0` is now in the `dev` extra of `pyproject.toml` and CI installs `pip install -e ".[dev]"`.
 
@@ -103,6 +104,8 @@ Revoking a known placeholder bootstrap password used to rotate the account to an
 ## 5. Trading and backtest findings
 
 ### B-001: Entry-bar exits are omitted
+
+**Status:** Resolved in `fix/audit-blockers`. The entry bar can hit the stop or target. Covered by `tests/test_audit_blockers.py`.
 
 **Severity:** P1 / High
 **Evidence:** `src/stock_screener/backtest.py:206-285`. Exits are evaluated before the current bar entry is created.
@@ -117,6 +120,8 @@ Revoking a known placeholder bootstrap password used to rotate the account to an
 - Trade logs prove the execution convention.
 
 ### B-002: Commission is charged once and against entry notional
+
+**Status:** Resolved in `fix/audit-blockers`. Commission is charged on each side's own notional. Covered by `tests/test_audit_blockers.py`.
 
 **Severity:** P1 / High
 **Evidence:** `src/stock_screener/backtest.py:327-334`. The entry path does not charge commission; the close path subtracts `commission_pct * entry_price * shares` only.
@@ -133,6 +138,8 @@ Revoking a known placeholder bootstrap password used to rotate the account to an
 
 ### B-003: Maximum drawdown percentage uses the wrong denominator
 
+**Status:** Resolved in `fix/audit-blockers`. Drawdown is measured against the peak at each point. Covered by `tests/test_audit_blockers.py`.
+
 **Severity:** P1 / High
 **Evidence:** `src/stock_screener/backtest.py:366-370`.
 
@@ -141,6 +148,8 @@ Revoking a known placeholder bootstrap password used to rotate the account to an
 **Fix:** Compute pointwise percentage drawdown against the running peak and take the maximum magnitude.
 
 ### B-004: Risk sizing is a one-share floor, not a ceiling
+
+**Status:** Resolved in `fix/audit-blockers`. Both limits are ceilings; the result can be 0 shares. Covered by `tests/test_audit_blockers.py`.
 
 **Severity:** P1 / High
 **Evidence:** `src/stock_screener/risk_management.py:103-137`.
@@ -151,6 +160,8 @@ Revoking a known placeholder bootstrap password used to rotate the account to an
 
 ### B-005: Weekly holding and Sharpe calculations are wrong
 
+**Status:** Resolved in `fix/audit-blockers`. Holding limits use calendar days and Sharpe uses the bar frequency. Covered by `tests/test_audit_blockers.py`.
+
 **Severity:** P1 for direct/domain use; latent for the current daily HTTP backtest route
 **Evidence:** `src/stock_screener/backtest.py:195-210, 236-242, 359-364`.
 
@@ -160,6 +171,8 @@ Revoking a known placeholder bootstrap password used to rotate the account to an
 
 ### B-006: Historical signals become stale position plans
 
+**Status:** Resolved in `fix/audit-blockers`. Signals carry `is_latest`; only fresh BUY signals are sized, one per ticker. Covered by `tests/test_api.py`.
+
 **Severity:** P1 / High
 **Evidence:** `backend/services.py:237-283`, `src/stock_screener/risk_management.py:152-190`.
 
@@ -168,6 +181,8 @@ Revoking a known placeholder bootstrap password used to rotate the account to an
 **Fix:** Separate historical logs from actionable plans, select the latest eligible signal, and include signal identity/date in the plan.
 
 ### B-007: MTF confirmation uses future weekly state
+
+**Status:** Resolved in `fix/audit-blockers`. Only weeks finished by the signal date count, and the trend can be `unknown`. Covered by `tests/test_audit_blockers.py`.
 
 **Severity:** P1 / High
 **Evidence:** `src/stock_screener/multi_timeframe.py:108-137`.
@@ -180,6 +195,8 @@ Revoking a known placeholder bootstrap password used to rotate the account to an
 
 ### D-001: YFinance end date is treated as inclusive
 
+**Status:** Resolved in `fix/audit-blockers`. The loader passes the provider the following day. Covered by `tests/test_audit_blockers.py`; also checked against live data on 2026-12-25.
+
 **Severity:** P1 / High
 **Evidence:** `src/stock_screener/data_loader.py:350-355`. Callers pass today's JST date directly to `yf.download`, whose `end` parameter is exclusive.
 
@@ -188,6 +205,8 @@ Revoking a known placeholder bootstrap password used to rotate the account to an
 **Fix:** Convert the public inclusive date to the provider's exclusive boundary and add a JST boundary test.
 
 ### D-002: Alert scans replay historical signals
+
+**Status:** Resolved in `fix/audit-blockers`. Alerts contain the last finished session only, with dates; schedules record sent signals per channel in `sent_alerts`. Covered by `tests/test_audit_blockers.py`.
 
 **Severity:** P1 / High
 **Evidence:** `src/stock_screener/alert.py:241-275, 331-393`; no seen-state or signal identity is stored.
@@ -198,7 +217,8 @@ Revoking a known placeholder bootstrap password used to rotate the account to an
 
 ### D-003: Alert messages have no size bound
 
-**Status:** Resolved in `audit/fastapi-react-migration`
+**Status:** Resolved in `fix/audit-blockers`. Size bound plus truncation between lines, so tags stay balanced.
+
 **Severity:** P1 / High
 **Evidence:** `format_summary_report()` had no cap or splitting; a synthetic 100-signal report was 5,777 characters, above Telegram's 4,096-character limit. `_bounded_alert_message()` in `src/stock_screener/alert.py` now caps output at 3,500 characters for both single-signal and summary reports, covered by `tests/test_alert.py`.
 
@@ -256,7 +276,8 @@ Revoking a known placeholder bootstrap password used to rotate the account to an
 
 ### P-003: Trailing stop initialization and check order are wrong
 
-**Status:** Partially resolved in `audit/fastapi-react-migration`
+**Status:** Resolved in `fix/audit-blockers`. `full_check()` raises trailing stops before testing them.
+
 **Severity:** P2
 **Evidence:** `add_position()` now seeds `trailing_stop` from the entry price and `trail_pct` (never from the hard stop).
 
@@ -265,6 +286,8 @@ Revoking a known placeholder bootstrap password used to rotate the account to an
 **Fix:** Move the trailing update ahead of the stop/target checks.
 
 ### P-004: Quote freshness is not represented
+
+**Status:** Resolved in `fix/audit-blockers`. `previousClose` is no longer used, positions store `priced_at`, and refresh/check return `stale_prices`. Covered by `tests/test_api.py`.
 
 **Severity:** P2
 **Evidence:** `src/stock_screener/portfolio.py:1024-1053`.
@@ -275,6 +298,8 @@ Revoking a known placeholder bootstrap password used to rotate the account to an
 
 ### P-005: Portfolio alert signatures are aggregate-level
 
+**Status:** Resolved in `fix/audit-blockers`. Delivery state is kept per event and channel, and cleared events are forgotten. Covered by `tests/test_audit_blockers.py`.
+
 **Severity:** P2
 **Evidence:** `src/stock_screener/portfolio.py:841-951`.
 
@@ -284,6 +309,8 @@ Revoking a known placeholder bootstrap password used to rotate the account to an
 
 ### P-006: R:R and take-profit direction are not validated
 
+**Status:** Resolved in `fix/audit-blockers`. R:R follows the trade direction, and the API rejects targets at or below entry. Covered by `tests/test_audit_blockers.py` and `tests/test_api.py`.
+
 **Severity:** P2
 **Evidence:** `src/stock_screener/price_target.py:60-63`; `backend/models.py:621-647`.
 
@@ -292,6 +319,8 @@ Revoking a known placeholder bootstrap password used to rotate the account to an
 **Fix:** Make R:R direction-aware and reject invalid long target relationships.
 
 ### P-007: Failed take-profit delivery is permanently lost
+
+**Status:** Resolved in `fix/audit-blockers`. A reached target stays active until delivery succeeds. Covered by `tests/test_api.py`.
 
 **Severity:** P2 with direct financial consequence
 **Evidence:** `src/stock_screener/portfolio.py` `full_check()` marks `tp_hit=True` and commits before external delivery. `backend/main.py` then records `delivered=False` for a failed channel, but the next check no longer returns the take-profit event, so it can never be retried. Probe: `take_profits={'7203': [0]}` followed by an empty event set after a simulated failed send.
@@ -310,6 +339,8 @@ Revoking a known placeholder bootstrap password used to rotate the account to an
 **Fix:** Add strategy indicator specifications or reject unsupported custom configurations.
 
 ### S-002: Some provider failures look like empty success
+
+**Status:** Resolved in `fix/audit-blockers`. Smart screen and MTF return `errors` per ticker, shown in the UI.
 
 **Severity:** P2
 **Evidence:** `screen_chain.py:186-188` and `multi_timeframe.py:184-185` catch failures and return no result; smart-screen and MTF responses do not expose structured errors.
@@ -343,6 +374,8 @@ Revoking a known placeholder bootstrap password used to rotate the account to an
 
 ### SEC-002: Local logout can be misleading
 
+**Status:** Resolved in `fix/audit-blockers`. The UI says when the server did not confirm the logout.
+
 **Severity:** P2
 **Evidence:** `frontend/src/main.jsx:141` clears the local token even when the server logout request fails.
 
@@ -367,6 +400,8 @@ Revoking a known placeholder bootstrap password used to rotate the account to an
 
 ### SEC-005: Reproducible Python dependencies and build-time secret exposure
 
+**Status:** Mostly resolved in `fix/audit-blockers`. Hashed `requirements.txt`, Actions pinned to SHAs, and secrets removed from the environment of the Render build commands. Still open: a secret scanner; the new Render build command has not run on Render.
+
 **Severity:** P1
 **Evidence:** Python dependencies use lower bounds only; no hash-locked requirements file exists and GitHub Actions use mutable tags. `render.yaml` runs `npm ci`, `npm run build`, and `pip install -r requirements.txt` while `TSE_ADMIN_PASSWORD` and a generated `TSE_JWT_SECRET` are service environment variables, which Render also exposes to build steps.
 
@@ -376,6 +411,8 @@ Revoking a known placeholder bootstrap password used to rotate the account to an
 
 ### SEC-006: Account-wide login lockout enables unauthenticated denial of service
 
+**Status:** Resolved in `fix/audit-blockers`. The account-wide limit no longer applies to addresses that signed in recently, `auth unlock` recovers an account, and password checks have their own small thread limit. An owner on a new address can still be blocked during an attack. Covered by `tests/test_audit_blockers.py`.
+
 **Severity:** P1 / High, confirmed
 **Evidence:** `src/stock_screener/auth.py` defines `MAX_ACCOUNT_FAILED_ATTEMPTS = 20` over a 15-minute window and counts failures per username independent of source IP. `backend/main.py` returns HTTP 429 for a locked account.
 
@@ -384,6 +421,8 @@ Revoking a known placeholder bootstrap password used to rotate the account to an
 **Fix:** Replace hard account lockout driven by untrusted failures with progressive per-source throttling plus risk scoring or CAPTCHA, add an administrative recovery path, and cap global login concurrency so bcrypt work cannot saturate the worker pool.
 
 ### SEC-007: Authenticated scans can exhaust the shared worker pool
+
+**Status:** Resolved in `fix/audit-blockers`. At most 2 scans per user and 6 overall; more get 503 with `Retry-After`. Covered by `tests/test_api.py`.
 
 **Severity:** P1 conditional
 **Evidence:** `backend/models.py` accepts up to 100 tickers with 3,650-day lookbacks, and `backend/services.py` builds up to eight worker threads per scan request. `backend/security.py` rate limits by request count only, with no global or per-user concurrency ceiling.
@@ -438,41 +477,41 @@ Required regression tests include:
 
 ### Phase 1: Trading correctness
 
-- [ ] Fix backtest entry-bar execution.
-- [ ] Implement two-sided fees.
-- [ ] Correct drawdown percentage.
-- [ ] Enforce risk/capital ceilings.
-- [ ] Fix weekly holding and Sharpe.
-- [ ] Fix MTF as-of-state and metadata.
-- [ ] Separate historical signals from actionable plans.
+- [x] Fix backtest entry-bar execution.
+- [x] Implement two-sided fees.
+- [x] Correct drawdown percentage.
+- [x] Enforce risk/capital ceilings.
+- [x] Fix weekly holding and Sharpe.
+- [x] Fix MTF as-of-state and metadata.
+- [x] Separate historical signals from actionable plans.
 
 ### Phase 2: Data and alert safety
 
-- [ ] Fix yfinance end-date conversion.
+- [x] Fix yfinance end-date conversion.
 - [x] Make earnings status explicit and fail closed (classification, API, UI; signal admission still open).
-- [ ] Add signal event IDs and latest-bar filtering.
+- [x] Add signal event IDs and latest-bar filtering.
 - [x] Add message size limits.
-- [ ] Add channel delivery receipts and retry state for take-profit events (P-007).
+- [x] Add channel delivery receipts and retry state for take-profit events (P-007).
 - [x] Select one scheduler authority.
-- [ ] Surface provider failures in smart-screen and MTF responses.
+- [x] Surface provider failures in smart-screen and MTF responses.
 
 ### Phase 3: Portfolio controls
 
 - [ ] Enforce capital, risk, and sector admission (in place; wire the sidebar risk percent through to the tracker).
 - [x] Define sector exposure denominator (cost basis vs configured capital).
-- [ ] Fix trailing initialization and update order (initialization done; ordering still open).
-- [ ] Persist quote freshness/status.
-- [ ] Make portfolio alert state event-level.
-- [ ] Validate direction of R:R and target levels.
+- [x] Fix trailing initialization and update order (initialization done; ordering still open).
+- [x] Persist quote freshness/status.
+- [x] Make portfolio alert state event-level.
+- [x] Validate direction of R:R and target levels.
 
 ### Phase 4: Production hardening
 
 - [ ] Move away from long-lived localStorage bearer tokens.
-- [ ] Make logout failure visible and recoverable.
+- [x] Make logout failure visible and recoverable.
 - [ ] Verify proxy identity and Render headers (SEC-004).
-- [ ] Replace the account-wide login lockout with progressive throttling and admin recovery (SEC-006).
-- [ ] Add global and per-user request concurrency limits (SEC-007).
-- [ ] Lock/hash Python dependencies and pin Actions to commit SHAs (SEC-005).
+- [x] Replace the account-wide login lockout with progressive throttling and admin recovery (SEC-006).
+- [x] Add global and per-user request concurrency limits (SEC-007).
+- [x] Lock/hash Python dependencies and pin Actions to commit SHAs (SEC-005).
 - [x] Migrate or remove the legacy portfolio file.
 - [ ] Add dependency and secret scanning.
 - [ ] Add browser/E2E coverage.
@@ -483,7 +522,7 @@ Required regression tests include:
 - [ ] Run the frontend build and audit from a clean checkout.
 - [ ] Run a clean Render-equivalent startup.
 - [ ] Verify login, settings, per-user isolation, alert capability, and portfolio transactions.
-- [ ] Verify live yfinance JST freshness.
+- [x] Verify live yfinance JST freshness.
 - [ ] Verify Telegram/Slack delivery and retry behavior.
 - [ ] Verify browser flows at mobile, tablet, and desktop widths.
 - [ ] Review the final diff for secrets, generated files, and unrelated changes.
@@ -504,19 +543,17 @@ The project is not considered production-ready until:
 - Unit, integration, API, and browser tests cover the critical flows.
 - The release owner signs off on the remaining research-only limitations.
 
+### Found on 2026-12-25 while running the real app
+
+- **Blank page in production (P0, fixed):** the security middleware kept sending fake request messages after the body, which current Starlette rejects while it streams a file, so no script or stylesheet arrived. Covered by `tests/test_security_extra.py`.
+- **Dividend yield 100 times too high (P1, fixed):** Yahoo sends percent, the filters expect a fraction, so the minimum-dividend filter passed nearly everything and the smart-screen dividend score was always full. Covered by `tests/test_audit_blockers.py`; the fundamentals cache moved to v3.
+
 ## 13. Current recommendation
 
-Keep the application labeled **internal research prototype / risky alpha** until Phase 1-3 are complete. Release provenance is now resolved on this branch, and 234 tests plus a clean frontend build and audit are useful evidence of basic integration. They do not override the unresolved trading correctness (B-001 to B-007), alert idempotency (D-002), portfolio admission and target validation (P-001, P-002, P-006, P-007), data boundary (D-001), and security findings SEC-001, SEC-004, SEC-005, SEC-006, and SEC-007.
+The calculation, alert and portfolio findings are closed on `fix/audit-blockers`. Before public traffic, the release owner still has to close or waive:
 
-Do not merge to `main` and point Render at it until at minimum the eight P1 items in section 14 are closed or explicitly waived by the release owner.
+1. **SEC-004:** find the real peer address of the Render proxy and set `TSE_TRUSTED_PROXY_CIDRS`. Until then all visitors share one rate-limit bucket and one login address.
+2. **SEC-001:** the 30-day token in `localStorage`.
+3. Real Telegram, Slack and Render runs; none has been verified.
 
-## 14. Ordered blocker list
-
-1. Commit the remaining working-tree changes so `HEAD` equals the verified tree. (Done for the earnings and admission hardening; re-verify any further concurrent work before shipping.)
-2. Fix backtest fee accounting (B-002), drawdown denominator (B-003), and entry-bar exits (B-001) with exact regression tests.
-3. Enforce risk and capital ceilings in `RiskManager` sizing itself (B-004); admission-side enforcement is already in place.
-4. Make MTF weekly state as-of-signal and tri-state; separate historical signal logs from actionable plans (B-006, B-007).
-5. Add durable signal event IDs to `AlertScanner` and include signal dates in reports (D-002).
-6. Replace the account-wide login lockout (SEC-006) and add scan concurrency limits (SEC-007).
-7. Convert the public inclusive end date to yfinance's exclusive boundary (D-001).
-8. Reconcile the Render proxy configuration with the trusted-proxy policy (SEC-004).
+Lower priority: S-001, S-003, S-004, earnings checks before a signal is sized or sent (D-005), mypy (22 errors with `--explicit-package-bases`, not a CI gate), and automated browser tests.
