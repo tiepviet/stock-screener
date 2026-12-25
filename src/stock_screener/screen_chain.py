@@ -90,6 +90,7 @@ class ScreenChainer:
         self.loader = loader or YFinanceDataLoader()
         self.engine = TechnicalEngine()
         self.fundamental_screener = FundamentalScreener(self.loader)
+        self.scan_errors: dict[str, str] = {}
 
         self.weights = weights or {
             "roe": 0.25,
@@ -130,6 +131,7 @@ class ScreenChainer:
 
         logger.info("Pass 1: Fundamental filter on %d tickers", len(tickers))
         fundies = self.fundamental_screener.screen(tickers, fundamental_conditions)
+        self.scan_errors = dict(self.fundamental_screener.last_errors)
         passed_fundamental = fundies["ticker"].tolist() if not fundies.empty else []
         logger.info("Pass 1 result: %d tickers", len(passed_fundamental))
 
@@ -184,6 +186,7 @@ class ScreenChainer:
                     details={**fund_data, **{k: round(v, 4) for k, v in {**fund_score, **tech_score}.items()}},
                 )
             except Exception:
+                self.scan_errors[ticker] = "data unavailable"
                 logger.exception("Technical scoring failed for %s", ticker)
                 return None
 

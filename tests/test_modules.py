@@ -397,7 +397,9 @@ def test_portfolio_sector_exposure(tmp_path: Path) -> None:
 
     pmod.PORTFOLIO_FILE = tmp_path / "pf.json"
     rm = RiskManager(total_capital=10_000_000)
-    pf = PortfolioTracker(total_capital=10_000_000, max_sector_pct=0.30)
+    # Admission now enforces the concentration cap, so disable it here to
+    # exercise the exposure calculation itself.
+    pf = PortfolioTracker(total_capital=10_000_000, max_sector_pct=1.0)
     for t in ["A", "B", "C"]:
         plan = rm.calculate_position(_buy_signal(ticker=t, price=100, sl=90))
         pf.add_position(plan, sector="Tech")
@@ -447,22 +449,23 @@ def test_fundamentals_cache_roundtrip(tmp_cache: Path) -> None:
     assert cached["roe"] == 0.15
 
 
-def test_fund_cache_v2_preserves_high_yield(tmp_cache: Path) -> None:
+def test_fund_cache_preserves_high_yield(tmp_cache: Path) -> None:
     """B3: a genuine dividend yield > 10% must not be divided by 100."""
     loader = YFinanceDataLoader()
     loader._write_fund_cache("7203.T", {"dividend_yield": 0.15})
-    assert (tmp_cache / "fundamentals" / "7203_T.v2.json").exists()
+    assert (tmp_cache / "fundamentals" / "7203_T.v3.json").exists()
     cached = loader._read_fund_cache("7203.T")
     assert cached["dividend_yield"] == 0.15
 
 
-def test_fund_cache_ignores_legacy_v1(tmp_cache: Path) -> None:
-    """B3: legacy v1 caches (no version suffix) are never read."""
+@pytest.mark.parametrize("name", ["7203_T.json", "7203_T.v2.json"])
+def test_fund_cache_ignores_old_versions(tmp_cache: Path, name: str) -> None:
+    """Old caches hold dividend yields in percent and are never read."""
     import json
     from datetime import datetime, timedelta
 
     loader = YFinanceDataLoader()
-    legacy = tmp_cache / "fundamentals" / "7203_T.json"
+    legacy = tmp_cache / "fundamentals" / name
     legacy.write_text(
         json.dumps({
             "_cached_at": (datetime.now() - timedelta(hours=1)).isoformat(),
@@ -473,7 +476,7 @@ def test_fund_cache_ignores_legacy_v1(tmp_cache: Path) -> None:
 
 
 def test_fund_cache_write_removes_legacy(tmp_cache: Path) -> None:
-    """B3: writing v2 cleans up the stale legacy file."""
+    """B3: writing cleans up the stale legacy file."""
     loader = YFinanceDataLoader()
     legacy = tmp_cache / "fundamentals" / "7203_T.json"
     legacy.write_text("{}")

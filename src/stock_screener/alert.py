@@ -3,7 +3,7 @@ Alert Module — scan tickers and send signals via Telegram.
 
 Usage:
     python alert.py                    # run once
-    python alert.py --daemon           # run daily at 15:30 JST
+    python alert.py --daemon           # run daily at 16:00 JST, new signals only
     python alert.py --tickers 7203 6758 9984
 
 Requires environment variables:
@@ -16,11 +16,15 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import threading
+from collections.abc import Callable
 from datetime import timedelta
+from urllib.parse import urlsplit
 
 import requests
 
-from .data_loader import YFinanceDataLoader
+from . import db
+from .data_loader import SESSION_FINAL_TIME, YFinanceDataLoader
 from .technical_engine import (
     BaseStrategy,
     OverboughtReversalSellStrategy,
@@ -30,10 +34,17 @@ from .technical_engine import (
     TechnicalEngine,
     TrendBreakdownSellStrategy,
     VolumeBreakoutStrategy,
+    scan_strategies,
 )
 from .watchlist import DEFAULT_TICKERS
 
 logger = logging.getLogger(__name__)
+
+try:
+    _ALERT_CONCURRENCY = max(1, min(int(os.getenv("TSE_ALERT_MAX_CONCURRENCY", "2")), 16))
+except (TypeError, ValueError):
+    _ALERT_CONCURRENCY = 2
+_ALERT_SEMAPHORE = threading.BoundedSemaphore(_ALERT_CONCURRENCY)
 
 
 # ---------------------------------------------------------------------------
@@ -62,7 +73,7 @@ class TelegramSender:
             True if sent successfully, False otherwise.
         """
         if not self.bot_token or not self.chat_id:
-            logger.info("Telegram not configured. Message:\n%s", text)
+            logger.info("Telegram not configured; message was not delivered")
             return False
 
         url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
@@ -74,13 +85,29 @@ class TelegramSender:
         }
 
         try:
-            resp = requests.post(url, json=payload, timeout=10)
+            if not _ALERT_SEMAPHORE.acquire(timeout=10):
+                return False
+            try:
+                resp = requests.post(url, json=payload, timeout=10, allow_redirects=False)
+            finally:
+                _ALERT_SEMAPHORE.release()
             resp.raise_for_status()
             logger.info("Telegram message sent")
             return True
-        except Exception:
-            logger.exception("Failed to send Telegram message")
+        except requests.RequestException as exc:
+            logger.warning(
+                "Telegram delivery failed (%s)",
+                type(exc).__name__,
+            )
             return False
+        except Exception as exc:
+            logger.warning("Telegram delivery failed (%s)", type(exc).__name__)
+            return False
+
+    def _send_safely(self, text: str) -> bool:
+        """Compatibility hook for callers that prefer a single send method."""
+
+        return self.send(text)
 
 
 # ---------------------------------------------------------------------------
@@ -91,9 +118,33 @@ class SlackSender:
     """Send messages via Slack Webhook (Incoming Webhook)."""
 
     def __init__(self, webhook_url: str | None = None) -> None:
-        self.webhook_url = webhook_url or os.getenv("SLACK_WEBHOOK_URL", "")
+        configured = webhook_url or os.getenv("SLACK_WEBHOOK_URL", "")
+        self.webhook_url = self._validate_webhook_url(configured)
         if not self.webhook_url:
-            logger.warning("SLACK_WEBHOOK_URL not set — messages will only be logged")
+            logger.warning("SLACK_WEBHOOK_URL is missing or invalid — delivery is disabled")
+
+    @staticmethod
+    def _validate_webhook_url(value: str) -> str:
+        if not value:
+            return ""
+        try:
+            parsed = urlsplit(value)
+        except ValueError:
+            return ""
+        hostname = (parsed.hostname or "").lower()
+        if (
+            parsed.scheme != "https"
+            or parsed.username
+            or parsed.password
+            or not (
+                hostname == "hooks.slack.com"
+                or hostname.endswith(".slack.com")
+                or hostname == "hooks.slack-gov.com"
+                or hostname.endswith(".slack-gov.com")
+            )
+        ):
+            return ""
+        return value
 
     @staticmethod
     def _html_to_mrkdwn(text: str) -> str:
@@ -119,23 +170,50 @@ class SlackSender:
             True if sent successfully, False otherwise.
         """
         if not self.webhook_url:
-            logger.info("Slack not configured. Message:\n%s", text)
+            logger.info("Slack not configured; message was not delivered")
             return False
 
         try:
             payload = {"text": self._html_to_mrkdwn(text)}
-            resp = requests.post(self.webhook_url, json=payload, timeout=10)
+            if not _ALERT_SEMAPHORE.acquire(timeout=10):
+                return False
+            try:
+                resp = requests.post(
+                    self.webhook_url,
+                    json=payload,
+                    timeout=10,
+                    allow_redirects=False,
+                )
+            finally:
+                _ALERT_SEMAPHORE.release()
             resp.raise_for_status()
             logger.info("Slack message sent")
             return True
-        except Exception:
-            logger.exception("Failed to send Slack message")
+        except requests.RequestException as exc:
+            logger.warning(
+                "Slack delivery failed (%s)",
+                type(exc).__name__,
+            )
+            return False
+        except Exception as exc:
+            logger.warning("Slack delivery failed (%s)", type(exc).__name__)
             return False
 
 
 # ---------------------------------------------------------------------------
 # Alert formatter
 # ---------------------------------------------------------------------------
+
+_MAX_ALERT_MESSAGE_CHARS = 3500
+
+
+def _bounded_alert_message(message: str) -> str:
+    if len(message) <= _MAX_ALERT_MESSAGE_CHARS:
+        return message
+    # Cut between lines: half an HTML tag makes Telegram reject the message
+    head = message[: _MAX_ALERT_MESSAGE_CHARS - 20].rsplit("\n", 1)[0]
+    return head + "\n…[truncated]"
+
 
 def format_signal_alert(signals: list[Signal], scan_date: str) -> str:
     """Format a list of signals into a Telegram-friendly HTML message.
@@ -148,7 +226,7 @@ def format_signal_alert(signals: list[Signal], scan_date: str) -> str:
         Formatted HTML string.
     """
     if not signals:
-        return f"📊 <b>{scan_date}</b> — Không có tín hiệu mới."
+        return _bounded_alert_message(f"📊 <b>{scan_date}</b> — Không có tín hiệu mới.")
 
     lines = [f"📊 <b>Tín hiệu giao dịch — {scan_date}</b>", ""]
 
@@ -171,18 +249,20 @@ def format_signal_alert(signals: list[Signal], scan_date: str) -> str:
         lines.append("")
 
     lines.append(f"📈 Tổng: {len(signals)} tín hiệu")
-    return "\n".join(lines)
+    return _bounded_alert_message("\n".join(lines))
 
 
 def format_summary_report(
     results: dict[str, list[Signal]],
     scan_date: str,
+    failed: int = 0,
 ) -> str:
     """Format a summary report for all scanned tickers.
 
     Args:
         results: Dict mapping ticker -> list of signals.
         scan_date: Scan date string.
+        failed: Tickers whose data could not be loaded.
 
     Returns:
         Formatted HTML string.
@@ -195,6 +275,7 @@ def format_summary_report(
         "",
         f"Đã scan: {len(results)} mã",
         f"Tín hiệu: {total}",
+        *([f"⚠️ Không tải được dữ liệu: {failed} mã"] if failed else []),
         "",
     ]
 
@@ -204,11 +285,38 @@ def format_summary_report(
             sigs = results[t]
             for s in sigs:
                 sl = f" SL={s.stop_loss:,.0f}" if s.stop_loss else ""
-                lines.append(f"  • <code>{t}</code> {s.signal_type.value} ¥{s.price:,.0f} ({s.strategy}){sl}")
+                lines.append(f"  • <code>{t}</code> {s.signal_type.value} ¥{s.price:,.0f} ({s.strategy}){sl} · {s.date:%Y-%m-%d}")
     else:
         lines.append("Không có tín hiệu nào.")
 
-    return "\n".join(lines)
+    return _bounded_alert_message("\n".join(lines))
+
+
+# ---------------------------------------------------------------------------
+# Delivery log (channels are global, so one log serves every account)
+# ---------------------------------------------------------------------------
+
+def _event_key(sig: Signal) -> str:
+    return f"{sig.date:%Y-%m-%d}|{sig.ticker}|{sig.strategy}|{sig.signal_type.value}"
+
+
+def _unsent(channel: str, results: dict[str, list[Signal]]) -> dict[str, list[Signal]]:
+    with db.connect() as conn:
+        rows = conn.execute("SELECT event FROM sent_alerts WHERE channel = ?", (channel,))
+        sent = {row["event"] for row in rows}
+    return {
+        ticker: [sig for sig in signals if _event_key(sig) not in sent]
+        for ticker, signals in results.items()
+    }
+
+
+def _mark_sent(channel: str, results: dict[str, list[Signal]]) -> None:
+    with db.connect() as conn:
+        conn.executemany(
+            "INSERT OR IGNORE INTO sent_alerts (channel, event) VALUES (?, ?)",
+            [(channel, _event_key(sig)) for signals in results.values() for sig in signals],
+        )
+        conn.execute("DELETE FROM sent_alerts WHERE sent_at < datetime('now', '-90 days')")
 
 
 # ---------------------------------------------------------------------------
@@ -245,6 +353,8 @@ class AlertScanner:
         ]
         self.telegram_sender = telegram_sender or TelegramSender()
         self.slack_sender = slack_sender or SlackSender()
+        self.last_delivery: dict[str, bool] = {"telegram": False, "slack": False}
+        self.scan_errors: dict[str, str] = {}
         self.loader = YFinanceDataLoader()
         self.engine = TechnicalEngine()
 
@@ -253,21 +363,22 @@ class AlertScanner:
         try:
             df = self.loader.fetch_ohlcv(ticker, start, end)
             df = self.engine.enrich(df)
-            signals: list[Signal] = []
-            for strat in self.strategies:
-                signals.extend(strat.generate_signals(df, ticker))
-            return ticker, signals
+            signals = scan_strategies(df, ticker, self.strategies)
+            return ticker, [sig for sig in signals if sig.is_latest]
         except Exception:
+            self.scan_errors[ticker] = "data unavailable"
             logger.exception("Scan failed for %s", ticker)
             return ticker, []
 
     def scan(self) -> dict[str, list[Signal]]:
-        """Scan all tickers and return signals (parallel).
+        """Scan all tickers in parallel.
 
         Returns:
-            Dict mapping ticker -> list of signals.
+            Dict mapping ticker -> signals from the last finished session.
         """
         from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        self.scan_errors = {}
 
         # JST market dates — UTC server would pick the wrong trading day
         from .data_loader import jst_now
@@ -285,32 +396,63 @@ class AlertScanner:
 
         return results
 
-    def scan_and_alert(self) -> dict[str, list[Signal]]:
-        """Scan all tickers, format results, and send via Telegram & Slack.
+    def deliver_results(
+        self,
+        results: dict[str, list[Signal]],
+        stop_event: threading.Event | None = None,
+        can_deliver: Callable[[], bool] | None = None,
+        new_only: bool = False,
+    ) -> bool:
+        """Deliver an already-computed scan, with an optional stop gate.
 
-        Returns:
-            Dict mapping ticker -> list of signals.
+        ``new_only`` is for schedules: each channel gets a signal once, and
+        nothing is sent when there is nothing new. A failed channel gets the
+        same signal again on the next run.
         """
-        results = self.scan()
+
         from .data_loader import jst_now
 
-        scan_date = jst_now().strftime("%Y-%m-%d %H:%M")
+        if self.tickers and len(self.scan_errors) == len(self.tickers):
+            logger.warning("Skipping alert delivery because every ticker failed")
+            return False
+        if stop_event is not None and stop_event.is_set():
+            logger.info("Scheduled alert delivery cancelled before dispatch")
+            return False
+        if can_deliver is not None and not can_deliver():
+            logger.info("Alert delivery cancelled because capability was revoked")
+            return False
 
-        # Send combined report (summary includes all signals)
-        summary = format_summary_report(results, scan_date)
-        sent = sum(
-            1
-            for sender in (self.telegram_sender, self.slack_sender)
-            if sender.send(summary)
-        )
-        if sent == 0:
+        scan_date = jst_now().strftime("%Y-%m-%d %H:%M")
+        self.last_delivery = {"telegram": False, "slack": False}
+        attempted = False
+        for channel, sender in (("telegram", self.telegram_sender), ("slack", self.slack_sender)):
+            batch = _unsent(channel, results) if new_only else results
+            if new_only and not any(batch.values()):
+                logger.info("%s: no new signals", channel)
+                continue
+            if (stop_event is not None and stop_event.is_set()) or (
+                can_deliver is not None and not can_deliver()
+            ):
+                break
+            attempted = True
+            report = format_summary_report(batch, scan_date, len(self.scan_errors))
+            if sender.send(report):
+                self.last_delivery[channel] = True
+                _mark_sent(channel, batch)
+        if attempted and not any(self.last_delivery.values()):
             logger.warning(
                 "No alert channels delivered the report (%d signals, %d tickers) — "
                 "check TELEGRAM/SLACK env config",
                 sum(len(v) for v in results.values()),
-                len(results),
+                len(self.tickers),
             )
+        return any(self.last_delivery.values())
 
+    def scan_and_alert(self, new_only: bool = False) -> dict[str, list[Signal]]:
+        """Scan all tickers, format results, and send via Telegram & Slack."""
+
+        results = self.scan()
+        self.deliver_results(results, new_only=new_only)
         return results
 
 
@@ -319,7 +461,7 @@ class AlertScanner:
 # ---------------------------------------------------------------------------
 
 def run_daemon(tickers: list[str], lookback: int = 365) -> None:
-    """Run scanner on a daily schedule (15:30 JST after market close).
+    """Send new signals once a day, when the session's data is final.
 
     Args:
         tickers: List of tickers to scan.
@@ -335,8 +477,10 @@ def run_daemon(tickers: list[str], lookback: int = 365) -> None:
 
     scanner = AlertScanner(tickers=tickers, lookback_days=lookback)
 
-    schedule.every().day.at("15:30", "Asia/Tokyo").do(scanner.scan_and_alert)
-    logger.info("Daemon started. Scanning at 15:30 JST daily.")
+    schedule.every().day.at(SESSION_FINAL_TIME, "Asia/Tokyo").do(
+        scanner.scan_and_alert, new_only=True
+    )
+    logger.info("Daemon started. Scanning at %s JST daily.", SESSION_FINAL_TIME)
     logger.info("Watching: %s", ", ".join(tickers))
 
     while True:
@@ -355,7 +499,7 @@ def run_daemon(tickers: list[str], lookback: int = 365) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="TSE Signal Alert Scanner")
-    parser.add_argument("--daemon", action="store_true", help="Run daily at 15:30 JST")
+    parser.add_argument("--daemon", action="store_true", help=f"Run daily at {SESSION_FINAL_TIME} JST")
     parser.add_argument("--tickers", nargs="*", default=DEFAULT_TICKERS, help="Tickers to scan")
     parser.add_argument("--lookback", type=int, default=365, help="Days of history")
     args = parser.parse_args()
@@ -373,8 +517,7 @@ def main() -> None:
         from .data_loader import jst_now
 
         scan_date = jst_now().strftime("%Y-%m-%d %H:%M")
-        summary = format_summary_report(results, scan_date)
-        print(summary)
+        print(format_summary_report(results, scan_date, len(scanner.scan_errors)))
 
 
 if __name__ == "__main__":

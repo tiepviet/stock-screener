@@ -1,7 +1,9 @@
 """Shared fixtures: synthetic OHLCV data + tmp dirs."""
 from __future__ import annotations
 
+import os
 import sys
+import tempfile
 from datetime import datetime
 from pathlib import Path
 
@@ -11,6 +13,15 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+# Set before any project import: tests must never touch the real data/ folder
+os.environ["TSE_DATA_DIR"] = tempfile.mkdtemp(prefix="tse-tests-")
+
+
+@pytest.fixture(autouse=True)
+def _own_portfolio_file(monkeypatch, tmp_path: Path) -> None:
+    from src.stock_screener import portfolio
+
+    monkeypatch.setattr(portfolio, "PORTFOLIO_FILE", tmp_path / "default-portfolio.json")
 
 
 @pytest.fixture
