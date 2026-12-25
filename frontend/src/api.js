@@ -1,5 +1,11 @@
 const API_BASE = import.meta.env.VITE_API_URL || '/api/v1'
-const TOKEN_KEY = 'tse_jwt'
+// On the API's own origin the session is an HttpOnly cookie that scripts cannot
+// read. That cookie is not sent to another origin, so there the token is kept
+// in memory only and a reload asks for the password again.
+const CROSS_ORIGIN = Boolean(import.meta.env.VITE_API_URL)
+let memoryToken = null
+let session = 0
+window.localStorage.removeItem('tse_jwt') // left by versions that stored the token
 
 export class ApiError extends Error {
   constructor(message, status, payload) {
@@ -10,13 +16,10 @@ export class ApiError extends Error {
   }
 }
 
-export function getToken() {
-  return window.localStorage.getItem(TOKEN_KEY)
-}
-
-export function setToken(token) {
-  if (token) window.localStorage.setItem(TOKEN_KEY, token)
-  else window.localStorage.removeItem(TOKEN_KEY)
+function startSession(result) {
+  session += 1
+  if (CROSS_ORIGIN) memoryToken = result.access_token
+  return result
 }
 
 function formatApiDetail(detail) {
@@ -34,9 +37,8 @@ function formatApiDetail(detail) {
 
 async function request(path, options = {}) {
   const headers = new Headers(options.headers || {})
-  const token = getToken()
-  const requestToken = token
-  if (token) headers.set('Authorization', `Bearer ${token}`)
+  const requestSession = session
+  if (memoryToken) headers.set('Authorization', `Bearer ${memoryToken}`)
   if (options.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json')
 
   let response
@@ -53,9 +55,10 @@ async function request(path, options = {}) {
 
   if (!response.ok) {
     const detail = formatApiDetail(payload?.detail || payload?.message) || (typeof payload === 'string' ? payload : null)
-    if (response.status === 401 && requestToken && getToken() === requestToken) {
-      setToken(null)
-      window.dispatchEvent(new CustomEvent('tse-auth-expired', { detail: { token: requestToken } }))
+    // A late 401 from an older session must not end a newer login.
+    if (response.status === 401 && requestSession === session) {
+      memoryToken = null
+      window.dispatchEvent(new CustomEvent('tse-auth-expired'))
     }
     throw new ApiError(detail || `Request failed (${response.status})`, response.status, payload)
   }
@@ -80,17 +83,13 @@ const qs = (params = {}) => {
 export const api = {
   health: () => request('/health'),
   setupStatus: () => request('/auth/setup-status'),
-  login: (username, password) => post('/auth/login', { username, password }),
+  login: (username, password) => post('/auth/login', { username, password }).then(startSession),
   me: () => request('/auth/me'),
   logout: () => post('/auth/logout'),
-  changePassword: async (currentPassword, newPassword) => {
-    const result = await post('/auth/change-password', {
-      current_password: currentPassword,
-      new_password: newPassword,
-    })
-    if (result?.access_token) setToken(result.access_token)
-    return result
-  },
+  changePassword: (currentPassword, newPassword) => post('/auth/change-password', {
+    current_password: currentPassword,
+    new_password: newPassword,
+  }).then(startSession),
 
   getSettings: () => request('/me/settings/sidebar'),
   saveSettings: (settings) => put('/me/settings/sidebar', settings),

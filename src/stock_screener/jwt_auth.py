@@ -1,9 +1,9 @@
 """
 JWT auth — 30-day tokens for "stay logged in" UX.
 
-The token is signed with a server-side secret (HS256) and stored in the
-browser's localStorage. On every page load the dashboard reads the
-token, verifies signature + expiry, and silently logs the user in.
+The token is signed with a server-side secret (HS256). The dashboard gets it
+in an HttpOnly cookie, so page scripts cannot read it; API clients send it as
+a bearer token.
 
 Secret management:
   - Auto-generated on first use, stored at data/jwt_secret.key
@@ -12,8 +12,7 @@ Secret management:
   - Rotate by deleting the file; existing tokens become invalid
 
 Security notes:
-  - HTTPS required in production (localStorage is readable by any JS on
-    the same origin). The FastAPI deployment must terminate TLS.
+  - HTTPS required in production; the FastAPI deployment must terminate TLS.
   - 30-day window is a UX trade-off; tighten by setting `days_valid`
     in `create_token`.
 """
@@ -35,7 +34,7 @@ logger = logging.getLogger(__name__)
 _ALGO = "HS256"
 _SECRET_PATH = db.DATA_DIR / "jwt_secret.key"
 _ISSUER = "tse-stock-screener"
-_TOKEN_DAYS = 30
+TOKEN_DAYS = 30
 _MIN_SECRET_LENGTH = 32
 _SECRET_PLACEHOLDERS = {
     "use-a-long-random-secret",
@@ -82,7 +81,7 @@ def _load_or_create_secret(path: Path | None = None) -> str:
 def create_token(
     user_id: int,
     username: str,
-    days_valid: int = _TOKEN_DAYS,
+    days_valid: int = TOKEN_DAYS,
     secret: str | None = None,
     token_version: int = 0,
 ) -> str:

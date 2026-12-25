@@ -35,8 +35,12 @@ The analysis engine remains in `src/stock_screener/`; the UI no longer depends o
 - **Alerts** contain fresh signals only. The auto-scan and `alert --daemon` send
   each signal once per channel and retry a channel that failed.
 - **Position size** is the smaller of what the risk rule and the capital allow,
-  and can be 0. TSE trades most shares in lots of 100; sizes are **not** rounded
-  to lots.
+  rounded down to whole lots, and can be 0. The default lot is 100 shares, as
+  for most TSE stocks; change it in Settings for ETFs, REITs or odd-lot trading.
+  Backtests use the same lots.
+- **Position plans** show the next earnings date and warn when it is within 14
+  days, because a price gap can jump over the stop. An unknown date is shown as
+  *Unknown*, never as safe.
 - **Backtests** fill at the next open, can stop out on the entry bar, assume the
   stop comes first when one bar touches both stop and target, charge commission
   and slippage on both sides, and count the holding limit in calendar days.
@@ -115,12 +119,14 @@ npm run preview
 ```
 
 Set `VITE_API_URL` when the frontend is hosted separately, for example
-`VITE_API_URL=https://api.example.com/api/v1`.
+`VITE_API_URL=https://api.example.com/api/v1`. In that setup the session is kept
+in memory only, so reloading the page asks for the password again.
 
 ## API overview
 
-All application routes are under `/api/v1` and authenticated routes use a
-Bearer JWT returned by `POST /api/v1/auth/login`.
+All application routes are under `/api/v1`. `POST /api/v1/auth/login` sets an
+HttpOnly, SameSite=Strict session cookie for the dashboard and also returns a
+JWT, which scripts send as a Bearer token.
 
 | Area | Examples |
 |---|---|
@@ -228,8 +234,9 @@ and configure `TSE_TRUSTED_PROXY_CIDRS` for the proxy in front of Render.
 # Python tests
 pytest
 
-# Ruff
+# Ruff and mypy
 ruff check backend src tests
+mypy
 
 # Frontend production build
 npm run build --prefix frontend

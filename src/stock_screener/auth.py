@@ -159,7 +159,7 @@ def create_user(
                 "VALUES (?, ?, ?, ?)",
                 (username, pw_hash, now, 1 if can_send_alerts else 0),
             )
-            uid = int(cur.lastrowid)
+            uid = int(cur.lastrowid or 0)
     except Exception as e:
         if "UNIQUE" in str(e):
             raise ValueError(f"Username '{username}' already exists") from e
@@ -508,11 +508,11 @@ def _cli(argv: list[str]) -> int:
 
     if args.cmd == "create-user":
         try:
-            user = create_user(args.username, args.password)
+            created = create_user(args.username, args.password)
         except ValueError as e:
             print(f"Error: {e}", file=sys.stderr)
             return 1
-        print(f"Created user '{user.username}' (id={user.id})")
+        print(f"Created user '{created.username}' (id={created.id})")
         return 0
 
     if args.cmd in {"grant-alerts", "revoke-alerts"}:

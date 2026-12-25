@@ -23,6 +23,11 @@ DEFAULT_RISK_PER_TRADE = 0.01   # 1% of total capital
 DEFAULT_HARD_STOP_PCT = 0.07    # 7% max loss
 
 
+def whole_lots(shares: float, lot_size: int) -> int:
+    """Round down to tradable lots. TSE stocks trade in 100s, some ETFs in 1s or 10s."""
+    return int(shares) // lot_size * lot_size
+
+
 @dataclass
 class PositionPlan:
     """Output of risk calculation for a single trade."""
@@ -51,7 +56,7 @@ class RiskManager:
     Rules:
       - Risk at most 1% of total capital per trade.
       - Stop-loss is the tighter of: ATR-based SL or 7% hard cap.
-      - Whole shares only; 0 shares when one would break either limit.
+      - Whole lots only; 0 shares when one lot would break either limit.
     """
 
     def __init__(
@@ -59,6 +64,7 @@ class RiskManager:
         total_capital: float,
         risk_per_trade: float = DEFAULT_RISK_PER_TRADE,
         hard_stop_pct: float = DEFAULT_HARD_STOP_PCT,
+        lot_size: int = 1,
     ) -> None:
         """Initialize risk manager.
 
@@ -66,6 +72,7 @@ class RiskManager:
             total_capital: Total portfolio capital in JPY.
             risk_per_trade: Fraction of capital to risk per trade (default 0.01 = 1%).
             hard_stop_pct: Maximum loss fraction before hard stop (default 0.07 = 7%).
+            lot_size: Shares per tradable lot.
         """
         if total_capital <= 0:
             raise ValueError("total_capital must be positive")
@@ -73,10 +80,13 @@ class RiskManager:
             raise ValueError("risk_per_trade must be between 0 and 1")
         if not 0 < hard_stop_pct < 1:
             raise ValueError("hard_stop_pct must be between 0 and 1")
+        if lot_size < 1:
+            raise ValueError("lot_size must be at least 1")
 
         self.total_capital = total_capital
         self.risk_per_trade = risk_per_trade
         self.hard_stop_pct = hard_stop_pct
+        self.lot_size = lot_size
 
     def calculate_position(self, signal: Signal) -> PositionPlan:
         """Compute position size for a BUY signal.
@@ -123,10 +133,12 @@ class RiskManager:
             )
 
         # Both are ceilings: a tight ATR stop must never lever the account, and
-        # one expensive share must not slip past the risk budget.
-        shares = min(int(risk_amount / risk_per_share), int(self.total_capital / entry))
+        # one expensive lot must not slip past the risk budget.
+        shares = whole_lots(
+            min(risk_amount / risk_per_share, self.total_capital / entry), self.lot_size
+        )
         if shares == 0:
-            logger.info("%s: one share exceeds the risk or capital limit.", signal.ticker)
+            logger.info("%s: one lot exceeds the risk or capital limit.", signal.ticker)
         position_value = shares * entry
         actual_risk = shares * risk_per_share
         risk_pct = actual_risk / self.total_capital if self.total_capital > 0 else 0

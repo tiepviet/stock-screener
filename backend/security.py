@@ -15,6 +15,7 @@ import time
 from collections.abc import Iterable
 from dataclasses import dataclass
 from threading import RLock
+from typing import Any
 
 import anyio
 from fastapi import Request
@@ -215,6 +216,12 @@ def _rate_limit_for(path: str) -> tuple[str, int, float]:
     return "api", _int_env("TSE_API_RATE_LIMIT", 120, 1, 10_000), 60.0
 
 
+def is_https(request: Request) -> bool:
+    """Whether the browser used HTTPS, also when a proxy ends TLS before us."""
+    forced = os.getenv("TSE_FORCE_HTTPS_HEADERS", "").lower() in {"1", "true", "yes"}
+    return forced or request.url.scheme == "https"
+
+
 class SecurityHeadersMiddleware(BaseHTTPMiddleware):
     """Add baseline headers, cache policy, and bounded request throttling."""
 
@@ -276,7 +283,7 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         # methods, and always buffering keeps the limit authoritative across
         # ASGI servers and HTTP/2 transports. The wall-clock budget stops a slow
         # client from pinning a worker with a trickled, never-finished body.
-        messages = []
+        messages: list[Any] = []
         total = 0
         body_deadline = _max_request_body_seconds()
         try:
@@ -388,11 +395,7 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
                 "style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; "
                 "form-action 'self'"
             )
-        if request.url.scheme == "https" or os.getenv("TSE_FORCE_HTTPS_HEADERS", "").lower() in {
-            "1",
-            "true",
-            "yes",
-        }:
+        if is_https(request):
             response.headers["Strict-Transport-Security"] = (
                 "max-age=31536000; includeSubDomains"
             )

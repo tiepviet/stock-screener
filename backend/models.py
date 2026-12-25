@@ -276,12 +276,7 @@ class SignalScanRequest(APIModel):
             "OverboughtReversal",
         ]
     ] = Field(
-        default_factory=lambda: [
-            "VolumeBreakout",
-            "PullbackMA",
-            "TrendBreakdown",
-            "OverboughtReversal",
-        ],
+        default=["VolumeBreakout", "PullbackMA", "TrendBreakdown", "OverboughtReversal"],
         min_length=1,
         max_length=4,
     )
@@ -296,6 +291,7 @@ class SignalScanRequest(APIModel):
     risk_percent: float | None = Field(default=None, gt=0, le=100, exclude=True)
     hard_stop_pct: float = Field(default=0.07, gt=0, lt=1)
     hard_stop_percent: float | None = Field(default=None, ge=0, le=100, exclude=True)
+    lot_size: int = Field(default=100, ge=1, le=10_000)
     volume_breakout_lookback: int = Field(default=20, ge=5, le=100)
     volume_multiplier: float = Field(default=1.2, ge=0.1, le=10)
     pullback_rsi_max: float = Field(default=60, ge=0, le=100)
@@ -352,6 +348,7 @@ class BacktestRequest(APIModel):
     risk_percent: float | None = Field(default=None, gt=0, le=100, exclude=True)
     hard_stop_pct: float = Field(default=0.07, gt=0, lt=1)
     hard_stop_percent: float | None = Field(default=None, ge=0, le=100, exclude=True)
+    lot_size: int = Field(default=100, ge=1, le=10_000)
     max_holding_days: int = Field(default=60, ge=0, le=3650)
     take_profit_pct: float = Field(default=0, ge=0, le=10)
     take_profit_percent: float | None = Field(default=None, ge=0, le=1000, exclude=True)
@@ -500,6 +497,7 @@ class SidebarSettingsRequest(APIModel):
         le=_MAX_LOOKBACK_DAYS,
         validation_alias=AliasChoices("lookback_days", "sb_lookback"),
     )
+    lot_size: int = Field(default=100, ge=1, le=10_000)
     language: Literal["EN", "VN"] = Field(
         default="EN",
         validation_alias=AliasChoices("language", "lang", "sb_lang"),
