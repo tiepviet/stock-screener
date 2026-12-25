@@ -330,3 +330,10 @@ def test_dividend_yield_is_a_fraction(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(yf, "Ticker", lambda t: SimpleNamespace(info={"dividendYield": 2.82}))
     fundamentals = data_loader.YFinanceDataLoader().fetch_fundamentals("7203")
     assert fundamentals["dividend_yield"] == pytest.approx(0.0282)
+
+
+def test_sizes_are_whole_lots() -> None:
+    signal = _signal("2024-01-01", price=1000.0, stop=950.0)
+    assert RiskManager(1_550_000, lot_size=100).calculate_position(signal).shares == 300
+    assert RiskManager(400_000, lot_size=100).calculate_position(signal).shares == 0
+    assert RiskManager(400_000).calculate_position(signal).shares == 80

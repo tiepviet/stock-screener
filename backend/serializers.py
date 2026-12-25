@@ -54,7 +54,7 @@ def safe_value(value: Any) -> Any:
         return pd.Timestamp(value).isoformat()
     if isinstance(value, np.generic):
         return safe_value(value.item())
-    if dataclasses.is_dataclass(value):
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
         return {
             str(key): safe_value(item)
             for key, item in dataclasses.asdict(value).items()
@@ -98,7 +98,7 @@ def safe_dataframe(df: pd.DataFrame, limit: int | None = None) -> list[dict[str,
 def signal_dict(signal: Signal) -> dict[str, Any]:
     """Serialize a technical signal with a few stable aliases."""
 
-    return safe_value(
+    result: dict[str, Any] = safe_value(
         {
             "ticker": signal.ticker,
             "signal_type": signal.signal_type.value,
@@ -111,10 +111,11 @@ def signal_dict(signal: Signal) -> dict[str, Any]:
             "is_latest": signal.is_latest,
         }
     )
+    return result
 
 
 def confirmed_signal_dict(signal: ConfirmedSignal) -> dict[str, Any]:
-    return safe_value(
+    result: dict[str, Any] = safe_value(
         {
             "ticker": signal.ticker,
             "signal_type": signal.signal_type.value,
@@ -131,12 +132,13 @@ def confirmed_signal_dict(signal: ConfirmedSignal) -> dict[str, Any]:
             "daily_signal": signal_dict(signal.daily_signal),
         }
     )
+    return result
 
 
 def price_targets_dict(targets: PriceTargets) -> dict[str, Any]:
     """Serialize PriceTargets while retaining the useful nested zones."""
 
-    return safe_value(
+    result: dict[str, Any] = safe_value(
         {
             "ticker": targets.ticker,
             "current_price": targets.current_price,
@@ -151,6 +153,7 @@ def price_targets_dict(targets: PriceTargets) -> dict[str, Any]:
             "reasoning": targets.reasoning,
         }
     )
+    return result
 
 
 def portfolio_dict(tracker: PortfolioTracker) -> dict[str, Any]:
@@ -196,8 +199,7 @@ def backtest_dict(result: Any) -> dict[str, Any]:
 
     trades = []
     for trade in result.trades:
-        trade_data = dataclasses.asdict(trade) if dataclasses.is_dataclass(trade) else vars(trade)
-        item = safe_value(trade_data)
+        item = safe_value(vars(trade))
         item["is_open"] = bool(getattr(trade, "is_open", False))
         trades.append(item)
     return {

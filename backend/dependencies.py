@@ -1,4 +1,4 @@
-"""FastAPI dependencies for bearer authentication."""
+"""FastAPI dependencies for cookie and bearer authentication."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from collections import Counter
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 
-from fastapi import Depends, HTTPException, Request, status
+from fastapi import Cookie, Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from src.stock_screener import db, jwt_auth
@@ -16,6 +16,7 @@ from .security import resolve_client_ip
 
 logger = logging.getLogger(__name__)
 _bearer = HTTPBearer(auto_error=False)
+SESSION_COOKIE = "tse_session"
 
 
 @dataclass(frozen=True)
@@ -36,18 +37,18 @@ def _unauthorized(detail: str = "Invalid or expired access token") -> HTTPExcept
     )
 
 
-def _decode_user(credentials: HTTPAuthorizationCredentials | None) -> CurrentUser:
-    if credentials is None or credentials.scheme.lower() != "bearer":
+def _decode_user(token: str | None) -> CurrentUser:
+    if not token:
         raise _unauthorized("Authentication required")
-    payload = jwt_auth.verify_token(credentials.credentials)
+    payload = jwt_auth.verify_token(token)
     if not isinstance(payload, dict):
         raise _unauthorized()
 
     try:
         user_id = int(payload.get("sub", ""))
         username = payload.get("username")
-        token_version = int(payload.get("tv"))
-    except (TypeError, ValueError):
+        token_version = int(payload["tv"])
+    except (KeyError, TypeError, ValueError):
         raise _unauthorized() from None
     if user_id <= 0 or not isinstance(username, str) or not username.strip():
         raise _unauthorized()
@@ -79,10 +80,15 @@ def _decode_user(credentials: HTTPAuthorizationCredentials | None) -> CurrentUse
 
 def get_current_user(
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
+    session: str | None = Cookie(default=None, alias=SESSION_COOKIE, include_in_schema=False),
 ) -> CurrentUser:
-    """Return the current user or raise a standards-compliant 401."""
+    """Return the current user or raise a standards-compliant 401.
 
-    return _decode_user(credentials)
+    Browsers on the API's own origin use the HttpOnly cookie; scripts and
+    frontends on another origin send the bearer token.
+    """
+
+    return _decode_user(credentials.credentials if credentials else session)
 
 
 # Scans hold a worker thread while they wait for market data. Without a ceiling
@@ -117,20 +123,10 @@ async def scan_user(user: CurrentUser = Depends(get_current_user)) -> AsyncItera
             del _active_scans[user.id]
 
 
-def get_optional_user(
-    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
-) -> CurrentUser | None:
-    """Optional variant used only by endpoints that can be public."""
-
-    if credentials is None:
-        return None
-    return _decode_user(credentials)
-
-
 def client_ip(request: Request) -> str:
     """Get a bounded client address using the configured proxy trust policy."""
 
     return resolve_client_ip(request)
 
 
-__all__ = ["CurrentUser", "client_ip", "get_current_user", "get_optional_user", "scan_user"]
+__all__ = ["SESSION_COOKIE", "CurrentUser", "client_ip", "get_current_user", "scan_user"]

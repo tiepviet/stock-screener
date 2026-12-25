@@ -219,7 +219,7 @@ class ScreenChainer:
         so incomplete data drags the score down instead of boosting it.
         """
         if isinstance(factor_keys, dict):
-            keys = factor_keys.keys()
+            keys = tuple(factor_keys)
             weights = factor_keys
         else:
             keys = factor_keys

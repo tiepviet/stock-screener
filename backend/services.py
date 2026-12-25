@@ -279,10 +279,12 @@ def position_plans(
     capital: float,
     risk_per_trade: float,
     hard_stop_pct: float,
-) -> list[PositionPlan]:
+    lot_size: int,
+) -> list[dict[str, Any]]:
     """Size the BUY signals that can still be acted on, one per ticker.
 
-    Older signals stay in the log: their entry price is gone.
+    Older signals stay in the log: their entry price is gone. Each plan says
+    whether an earnings report is near, because a gap can jump over the stop.
     """
 
     actionable = {
@@ -291,13 +293,36 @@ def position_plans(
         if signal.is_latest and signal.signal_type.value == "BUY"
     }
     try:
-        return RiskManager(
+        plans = RiskManager(
             total_capital=capital,
             risk_per_trade=risk_per_trade,
             hard_stop_pct=hard_stop_pct,
+            lot_size=lot_size,
         ).batch_positions(list(actionable.values()))
     except ValueError as exc:
         raise ServiceError(str(exc)) from exc
+    earnings = _plan_earnings([plan.ticker for plan in plans])
+    return [{**vars(plan), **earnings[plan.ticker]} for plan in plans]
+
+
+def _plan_earnings(tickers: list[str]) -> dict[str, dict[str, Any]]:
+    """Earnings date and risk per ticker; an unknown date never reads as safe."""
+    try:
+        with provider_slot():
+            found = EarningsCalendar(loader=get_loader()).check_batch(tickers)
+    except ProviderBusyError:
+        found = {}  # the plans themselves are still valid
+    result: dict[str, dict[str, Any]] = {}
+    for ticker in tickers:
+        info = found.get(ticker)
+        if info is None or info.status != "known" or info.next_earnings_date is None:
+            result[ticker] = {"earnings_date": None, "earnings_risk": "unknown"}
+        else:
+            result[ticker] = {
+                "earnings_date": info.next_earnings_date,
+                "earnings_risk": "upcoming" if info.is_upcoming else "clear",
+            }
+    return result
 
 
 def smart_screen(payload: Any, user_id: int) -> tuple[list[Any], list[dict[str, str]]]:
@@ -410,10 +435,11 @@ def analyze_price_targets(payload: Any) -> Any:
 def run_backtest(payload: Any) -> Any:
     loader = get_loader()
     frame = fetch_ohlcv(loader, payload.ticker, payload.lookback_days)
-    if payload.strategy == "VolumeBreakout":
-        strategy = VolumeBreakoutStrategy()
-    else:
-        strategy = PullbackMAStrategy()
+    strategy = (
+        VolumeBreakoutStrategy()
+        if payload.strategy == "VolumeBreakout"
+        else PullbackMAStrategy()
+    )
     try:
         backtester = Backtester(
             initial_capital=payload.initial_capital,
@@ -423,6 +449,7 @@ def run_backtest(payload: Any) -> Any:
             take_profit_pct=payload.take_profit_pct,
             commission_pct=payload.commission_pct,
             slippage_pct=payload.slippage_pct,
+            lot_size=payload.lot_size,
         )
         return backtester.run_multi(frame, strategy, payload.ticker)
     except (ValueError, KeyError) as exc:

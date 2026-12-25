@@ -22,6 +22,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from functools import wraps
 from pathlib import Path
+from typing import Any
 
 try:  # POSIX advisory locks protect the JSON file across worker processes.
     import fcntl
@@ -434,7 +435,7 @@ _ALERT_CHANNELS = ("telegram", "slack")
 _ALERT_CLAIM_TTL_SECONDS = 120
 
 
-def _alert_delivery_state_from_data(raw: object) -> dict[str, dict[str, dict[str, object]]]:
+def _alert_delivery_state_from_data(raw: object) -> dict[str, dict[str, dict[str, Any]]]:
     """Validate persisted delivery state: channel -> event key -> status."""
 
     if raw is None:
@@ -513,7 +514,7 @@ class PortfolioTracker:
         self.closed_trades: list[dict] = []
         self.recovered_corrupt_file: str | None = None
         self.storage_error: str | None = None
-        self.alert_delivery_state: dict[str, dict[str, dict[str, object]]] = {}
+        self.alert_delivery_state: dict[str, dict[str, dict[str, Any]]] = {}
         self._transaction_active = False
         self._load()
 
@@ -1162,19 +1163,16 @@ class PortfolioTracker:
         return hit
 
     @_atomic_mutation
-    def full_check(self) -> dict[str, list]:
+    def full_check(self) -> dict[str, Any]:
         """Run all checks in one call. Returns dict of events."""
-        events = {
-            "stop_losses": [],
-            "trailing_stops": [],
-            "take_profits": {},
-        }
         # Raise trailing stops *before* testing them, otherwise a stop moved by
         # the latest price is only enforced on the following poll.
         self.update_trailing_stops()
-        events["stop_losses"] = self.check_stop_losses()
-        events["trailing_stops"] = [t for t, _ in self.check_trailing_stops()]
-        events["take_profits"] = self.check_take_profits()
+        events = {
+            "stop_losses": self.check_stop_losses(),
+            "trailing_stops": [t for t, _ in self.check_trailing_stops()],
+            "take_profits": self.check_take_profits(),
+        }
         # Forget cleared events, so the same stop alerts again if it recurs
         active = self.active_alerts()
         self.alert_delivery_state = {

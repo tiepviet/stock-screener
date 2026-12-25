@@ -14,6 +14,7 @@ from datetime import datetime
 import numpy as np
 import pandas as pd
 
+from .risk_management import whole_lots
 from .technical_engine import BaseStrategy, Signal, SignalType
 
 logger = logging.getLogger(__name__)
@@ -139,6 +140,7 @@ class Backtester:
         take_profit_pct: float = 0.0,
         commission_pct: float = 0.001,
         slippage_pct: float = 0.001,
+        lot_size: int = 1,
     ) -> None:
         """Initialize backtester.
 
@@ -152,7 +154,10 @@ class Backtester:
             commission_pct: Commission per fill as fraction of its value.
             slippage_pct: Slippage per fill as fraction of price. Buys fill
                 worse (entry * (1 + s)), sells fill worse (price * (1 - s)).
+            lot_size: Shares per tradable lot.
         """
+        if lot_size < 1:
+            raise ValueError("lot_size must be at least 1")
         if take_profit_pct < 0:
             raise ValueError("take_profit_pct must be >= 0")
         if not 0 <= commission_pct < 1:
@@ -167,6 +172,7 @@ class Backtester:
             raise ValueError("hard_stop_pct must be in [0, 1)")
         if max_holding_days < 0:
             raise ValueError("max_holding_days must be >= 0")
+        self.lot_size = lot_size
         self.initial_capital = initial_capital
         self.risk_per_trade = risk_per_trade
         self.hard_stop_pct = hard_stop_pct
@@ -302,12 +308,15 @@ class Backtester:
                 ticker, entry_price, stop_loss,
             )
             return None
-        shares = min(
-            int(capital * self.risk_per_trade / risk_per_share),
-            int(capital / (entry_price * (1 + self.commission_pct))),
+        shares = whole_lots(
+            min(
+                capital * self.risk_per_trade / risk_per_share,
+                capital / (entry_price * (1 + self.commission_pct)),
+            ),
+            self.lot_size,
         )
         if shares == 0:
-            logger.info("%s: one share exceeds the risk or cash limit. Skipping entry.", ticker)
+            logger.info("%s: one lot exceeds the risk or cash limit. Skipping entry.", ticker)
             return None
         return Trade(
             ticker=ticker,

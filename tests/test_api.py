@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -9,6 +10,7 @@ from fastapi.testclient import TestClient
 
 from backend.main import create_app
 from src.stock_screener import auth, db, jwt_auth, portfolio
+from src.stock_screener.earnings_calendar import EarningsInfo
 
 
 @pytest.fixture
@@ -187,6 +189,14 @@ def test_position_plans_use_only_fresh_signals_once_per_ticker(
 
     monkeypatch.setattr(services.YFinanceDataLoader, "fetch_ohlcv", fetch)
     monkeypatch.setattr(services, "_strategy", lambda name, payload: EveryBar())
+    soon = datetime(2024, 4, 1)
+    monkeypatch.setattr(
+        services.EarningsCalendar,
+        "check_batch",
+        lambda self, tickers: {
+            t: EarningsInfo(t, next_earnings_date=soon, is_upcoming=True) for t in tickers
+        },
+    )
     headers = _headers(_login(api_client))
     body = api_client.post(
         "/api/v1/signals/scans",
@@ -197,6 +207,16 @@ def test_position_plans_use_only_fresh_signals_once_per_ticker(
     assert [(p["ticker"], p["signal_date"][:10]) for p in body["position_plans"]] == [
         ("7203", str(index[-1].date()))
     ]
+    plan = body["position_plans"][0]
+    assert plan["shares"] % 100 == 0
+    assert (plan["earnings_date"][:10], plan["earnings_risk"]) == ("2024-04-01", "upcoming")
+
+    def unavailable(self, tickers):
+        raise services.ProviderBusyError("busy")
+
+    monkeypatch.setattr(services.EarningsCalendar, "check_batch", unavailable)
+    (unknown,) = services._plan_earnings(["7203"]).values()
+    assert unknown["earnings_risk"] == "unknown"
 
     mtf = api_client.post(
         "/api/v1/signals/multi-timeframe", headers=headers, json={"tickers": ["6758"]}
@@ -266,3 +286,28 @@ def test_failed_portfolio_alert_is_retried(
     assert third["active_alerts"] == ["7203 ¥105: take-profit ¥110 reached"]
     assert len(sent) == 2
     assert "take-profit ¥110 reached" in sent[1]
+
+
+def test_browser_session_lives_in_a_protected_cookie(
+    api_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TSE_FORCE_HTTPS_HEADERS", "true")
+    api_client.base_url = "https://testserver"
+    auth.create_user("alice", "correct-password")
+    login = api_client.post(
+        "/api/v1/auth/login", json={"username": "alice", "password": "correct-password"}
+    )
+    cookie = login.headers["set-cookie"].lower()
+    assert all(flag in cookie for flag in ("httponly", "samesite=strict", "secure", "path=/api/v1"))
+    assert api_client.get("/api/v1/auth/me").json()["username"] == "alice"
+
+    changed = api_client.post(
+        "/api/v1/auth/change-password",
+        json={"current_password": "correct-password", "new_password": "another-password"},
+    )
+    assert changed.status_code == 200
+    assert api_client.get("/api/v1/auth/me").status_code == 200
+
+    assert api_client.post("/api/v1/auth/logout").status_code == 200
+    assert "tse_session" not in api_client.cookies
+    assert api_client.get("/api/v1/auth/me").status_code == 401

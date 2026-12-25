@@ -365,6 +365,8 @@ Revoking a known placeholder bootstrap password used to rotate the account to an
 
 ### SEC-001: Long-lived bearer token in localStorage
 
+**Status:** Resolved after `fix/audit-blockers`. The dashboard uses an HttpOnly, SameSite=Strict cookie; a frontend on another origin keeps the token in memory only. Covered by `tests/test_api.py`.
+
 **Severity:** P1 conditional
 **Evidence:** `frontend/src/api.js:13-19`, `src/stock_screener/jwt_auth.py:38, 82-104`.
 
@@ -506,7 +508,7 @@ Required regression tests include:
 
 ### Phase 4: Production hardening
 
-- [ ] Move away from long-lived localStorage bearer tokens.
+- [x] Move away from long-lived localStorage bearer tokens.
 - [x] Make logout failure visible and recoverable.
 - [ ] Verify proxy identity and Render headers (SEC-004).
 - [x] Replace the account-wide login lockout with progressive throttling and admin recovery (SEC-006).
@@ -553,7 +555,6 @@ The project is not considered production-ready until:
 The calculation, alert and portfolio findings are closed on `fix/audit-blockers`. Before public traffic, the release owner still has to close or waive:
 
 1. **SEC-004:** find the real peer address of the Render proxy and set `TSE_TRUSTED_PROXY_CIDRS`. Until then all visitors share one rate-limit bucket and one login address.
-2. **SEC-001:** the 30-day token in `localStorage`.
-3. Real Telegram, Slack and Render runs; none has been verified.
+2. Real Telegram, Slack and Render runs; none has been verified.
 
-Lower priority: S-001, S-003, S-004, earnings checks before a signal is sized or sent (D-005), mypy (22 errors with `--explicit-package-bases`, not a CI gate), and automated browser tests.
+Lower priority: S-001, S-003, S-004, an earnings warning in Telegram/Slack alerts (position plans have one, D-005), and automated browser tests.

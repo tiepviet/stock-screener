@@ -21,7 +21,17 @@ from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from anyio import CapacityLimiter, to_thread
-from fastapi import APIRouter, Body, Depends, FastAPI, HTTPException, Query, Request, status
+from fastapi import (
+    APIRouter,
+    Body,
+    Depends,
+    FastAPI,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    status,
+)
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
@@ -38,7 +48,7 @@ from src.stock_screener.profit_target import TargetRow, calculate_exit_price, su
 from src.stock_screener.watchlist import canonical_ticker
 
 from . import services
-from .dependencies import CurrentUser, client_ip, get_current_user, scan_user
+from .dependencies import SESSION_COOKIE, CurrentUser, client_ip, get_current_user, scan_user
 from .models import (
     AlertChannelTestRequest,
     AlertScanRequest,
@@ -67,7 +77,7 @@ from .models import (
     WatchlistRequest,
 )
 from .scheduler import auto_scan_loop, reset_auto_scan_schedule
-from .security import SecurityHeadersMiddleware
+from .security import SecurityHeadersMiddleware, is_https
 from .serializers import (
     backtest_dict,
     confirmed_signal_dict,
@@ -300,7 +310,7 @@ def _sidebar_payload(raw: Any) -> dict[str, Any]:
         {
             "capital": settings.capital,
             "total_capital": settings.capital,
-            "risk_percent": round(settings.risk_pct, 10),
+            "risk_percent": round(settings.risk_pct or 1, 10),
             "risk_fraction": settings.risk_per_trade,
             "hard_stop_percent": round(settings.hard_stop_pct * 100, 10),
             "settings": settings.as_legacy_dict(),
@@ -400,6 +410,20 @@ def _valid_profit_rows(rows: list[dict[str, Any]]) -> list[TargetRow]:
     return result
 
 
+def _set_session_cookie(response: Response, request: Request, token: str) -> None:
+    # HttpOnly keeps the token away from injected scripts; Strict keeps other
+    # sites from acting with it.
+    response.set_cookie(
+        SESSION_COOKIE,
+        token,
+        max_age=jwt_auth.TOKEN_DAYS * 86_400,
+        path=API_PREFIX,
+        secure=is_https(request),
+        httponly=True,
+        samesite="strict",
+    )
+
+
 def _register_routes(router: APIRouter) -> None:
     # ------------------------------------------------------------------
     # Health and authentication
@@ -414,7 +438,9 @@ def _register_routes(router: APIRouter) -> None:
         return SetupStatusResponse(has_users=has_users, needs_setup=not has_users)
 
     @router.post("/auth/login", response_model=LoginResponse, tags=["auth"])
-    async def login(payload: LoginRequest, request: Request) -> LoginResponse:
+    async def login(
+        payload: LoginRequest, request: Request, response: Response
+    ) -> LoginResponse:
         try:
             record, error = await to_thread.run_sync(
                 auth.attempt_login,
@@ -448,6 +474,7 @@ def _register_routes(router: APIRouter) -> None:
         except Exception as exc:
             logger.exception("Could not issue login token")
             raise HTTPException(status_code=500, detail="Login service unavailable") from exc
+        _set_session_cookie(response, request, token)
         return LoginResponse(
             access_token=token,
             user=UserResponse(
@@ -462,18 +489,23 @@ def _register_routes(router: APIRouter) -> None:
         return _user_payload(user.id, user.username, user.can_send_alerts)
 
     @router.post("/auth/logout", tags=["auth"])
-    def logout(user: CurrentUser = Depends(get_current_user)) -> dict[str, str]:
+    def logout(
+        response: Response, user: CurrentUser = Depends(get_current_user)
+    ) -> dict[str, str]:
         try:
             auth.increment_token_version(user.id)
         except KeyError:
             # The auth dependency already proved existence; this is defensive
             # for a concurrent account deletion.
             pass
+        response.delete_cookie(SESSION_COOKIE, path=API_PREFIX)
         return {"message": "Logged out"}
 
     @router.post("/auth/change-password", tags=["auth"])
     async def change_password(
         payload: ChangePasswordRequest,
+        request: Request,
+        response: Response,
         user: CurrentUser = Depends(get_current_user),
     ) -> dict[str, Any]:
         valid = await run_in_threadpool(auth.verify_user, user.username, payload.current_password)
@@ -492,6 +524,7 @@ def _register_routes(router: APIRouter) -> None:
             token = await run_in_threadpool(_issue_token, new_user)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        _set_session_cookie(response, request, token)
         return {
             "message": "Password changed; existing sessions were revoked",
             "access_token": token,
@@ -557,7 +590,7 @@ def _register_routes(router: APIRouter) -> None:
 
     @router.get("/me/watchlist", tags=["settings"])
     def get_watchlist(user: CurrentUser = Depends(get_current_user)) -> list[str]:
-        return safe_value(user_store.get_watchlist(user.id))
+        return user_store.get_watchlist(user.id)
 
     @router.post("/me/watchlist", tags=["settings"])
     def add_watchlist(
@@ -568,7 +601,7 @@ def _register_routes(router: APIRouter) -> None:
             user_store.add_watchlist_many(user.id, list(payload.tickers))
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        return safe_value(user_store.get_watchlist(user.id))
+        return user_store.get_watchlist(user.id)
 
     @router.delete("/me/watchlist/{ticker}", tags=["settings"])
     def remove_watchlist(
@@ -577,7 +610,7 @@ def _register_routes(router: APIRouter) -> None:
     ) -> list[str]:
         canonical = _parse_ticker(ticker)
         user_store.remove_from_watchlist(user.id, canonical)
-        return safe_value(user_store.get_watchlist(user.id))
+        return user_store.get_watchlist(user.id)
 
     @router.get("/me/auto-scan", tags=["settings"])
     def get_auto_scan(user: CurrentUser = Depends(get_current_user)) -> dict[str, Any]:
@@ -715,8 +748,9 @@ def _register_routes(router: APIRouter) -> None:
             capital=payload.capital_jpy,
             risk_per_trade=payload.risk_per_trade,
             hard_stop_pct=payload.hard_stop_pct,
+            lot_size=payload.lot_size,
         )
-        plan_rows = [safe_value(vars(plan)) for plan in plans]
+        plan_rows = [safe_value(plan) for plan in plans]
         by_type: dict[str, int] = {}
         by_strategy: dict[str, int] = {}
         for signal in serialized:

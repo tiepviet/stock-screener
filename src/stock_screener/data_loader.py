@@ -250,6 +250,11 @@ class BaseDataLoader(ABC):
         ...
 
     @abstractmethod
+    def fetch_batch_fundamentals(self, tickers: list[str]) -> dict[str, dict[str, Any]]:
+        """Fetch fundamentals for several tickers, keyed by the given ticker."""
+        ...
+
+    @abstractmethod
     def normalize_ticker(self, ticker: str) -> str:
         """Normalize ticker to the provider's expected format."""
         ...
