@@ -38,17 +38,29 @@ class Trade:
     pnl: float = 0.0
     pnl_pct: float = 0.0
     exit_reason: str = ""
+    entry_fee: float = 0.0
+    exit_fee: float = 0.0
 
     @property
     def is_open(self) -> bool:
         return self.exit_date is None
 
-    def close(self, exit_date: datetime, exit_price: float, reason: str = "") -> None:
+    def close(
+        self,
+        exit_date: datetime,
+        exit_price: float,
+        reason: str = "",
+        commission_pct: float = 0.0,
+    ) -> float:
+        """Close the trade and return the cash received after the exit fee."""
         self.exit_date = exit_date
         self.exit_price = exit_price
         self.exit_reason = reason
-        self.pnl = (exit_price - self.entry_price) * self.shares
-        self.pnl_pct = (exit_price - self.entry_price) / self.entry_price
+        self.exit_fee = commission_pct * exit_price * self.shares
+        fees = self.entry_fee + self.exit_fee
+        self.pnl = (exit_price - self.entry_price) * self.shares - fees
+        self.pnl_pct = self.pnl / (self.entry_price * self.shares)
+        return exit_price * self.shares - self.exit_fee
 
 
 # ---------------------------------------------------------------------------
@@ -109,10 +121,13 @@ class Backtester:
 
     Default rules:
       - Enter on BUY signal at next-bar open, adjusted for slippage.
-      - Exit on stop-loss hit or end of data, adjusted for slippage.
+      - Exit on stop-loss, take-profit, max holding time or end of data. The
+        entry bar counts: a stop or target inside it closes the trade.
+      - If one bar reaches both the stop and the target, the stop wins.
       - 1 position at a time per ticker.
-      - Every fill pays commission (default 0.1%) plus slippage (default 0.1%),
-        so results are realistic, not optimistic.
+      - Every fill, entry and exit, pays commission (default 0.1% of its value)
+        plus slippage (default 0.1%).
+      - A trade that cannot fit one share inside the risk budget is skipped.
     """
 
     def __init__(
@@ -131,9 +146,10 @@ class Backtester:
             initial_capital: Starting capital in JPY.
             risk_per_trade: Fraction of capital risked per trade.
             hard_stop_pct: Maximum loss before forced exit.
-            max_holding_days: Max days to hold before forced exit (0 = no limit).
+            max_holding_days: Max calendar days to hold before forced exit,
+                whatever the bar interval (0 = no limit).
             take_profit_pct: Take-profit threshold from entry (0 = disabled).
-            commission_pct: Commission per trade as fraction of position value.
+            commission_pct: Commission per fill as fraction of its value.
             slippage_pct: Slippage per fill as fraction of price. Buys fill
                 worse (entry * (1 + s)), sells fill worse (price * (1 - s)).
         """
@@ -191,11 +207,7 @@ class Backtester:
             signal_map.setdefault(d, []).append(sig)
 
         prev_date: datetime | None = None
-
-        # Bar-frequency detection: weekly bars must convert max_holding_days to
-        # bar count — calendar-day math would force-exit ~5x too early.
-        bar_gap = df.index[1] - df.index[0] if len(df) >= 2 else pd.Timedelta(days=1)
-        weekly_bars = bar_gap >= pd.Timedelta(days=4)
+        last_close: float | None = None
 
         for i in range(len(df)):
             row = df.iloc[i]
@@ -203,112 +215,48 @@ class Backtester:
             if isinstance(current_date, pd.Timestamp):
                 current_date = current_date.to_pydatetime()
 
-            # --- Check open position ---
-            if open_trade is not None:
-                days_held = (current_date - open_trade.entry_date).days
-                if weekly_bars:
-                    days_held //= 7
-                take_profit_price = (
-                    open_trade.entry_price * (1 + self.take_profit_pct)
-                    if self.take_profit_pct > 0
-                    else float("inf")
+            # --- Entry: the signal fired on the PREVIOUS bar, so it fills at
+            #     THIS bar's open (no look-ahead). This runs before the exits:
+            #     cash from an intrabar exit was not there at the open. ---
+            if open_trade is None and prev_date in signal_map:
+                open_trade = self._enter(
+                    signal_map[prev_date][0], row["Open"], current_date,
+                    capital, ticker, strategy_name,
                 )
-                bar_open = float(row["Open"])
+                if open_trade is not None:
+                    capital -= open_trade.entry_price * open_trade.shares + open_trade.entry_fee
 
-                # Stop-loss first (worst case): gap-down below SL exits at open
-                if row["Low"] <= open_trade.stop_loss:
-                    exit_price = min(bar_open, open_trade.stop_loss) * (1 - self.slippage_pct)
-                    open_trade.close(current_date, exit_price, "STOP_LOSS")
-                    self._charge_commission(open_trade, self.commission_pct)
-                    capital += (open_trade.entry_price * open_trade.shares) + open_trade.pnl
-                    trades.append(open_trade)
-                    open_trade = None
-
-                # Take-profit (intra-bar: if high >= TP); gap-up above TP exits at open
-                elif row["High"] >= take_profit_price:
-                    exit_price = max(bar_open, take_profit_price) * (1 - self.slippage_pct)
-                    open_trade.close(current_date, exit_price, "TAKE_PROFIT")
-                    self._charge_commission(open_trade, self.commission_pct)
-                    capital += (open_trade.entry_price * open_trade.shares) + open_trade.pnl
-                    trades.append(open_trade)
-                    open_trade = None
-
-                # Max holding period
-                elif self.max_holding_days > 0 and days_held >= self.max_holding_days:
-                    open_trade.close(current_date, float(row["Close"]) * (1 - self.slippage_pct), "MAX_HOLD")
-                    self._charge_commission(open_trade, self.commission_pct)
-                    capital += (open_trade.entry_price * open_trade.shares) + open_trade.pnl
-                    trades.append(open_trade)
-                    open_trade = None
-
-            # --- Check for new entry (signal fired on the PREVIOUS bar, so the
-            #     entry fills at THIS bar's open — no look-ahead bias) ---
-            if open_trade is None and prev_date is not None and prev_date in signal_map:
-                if pd.isna(row["Open"]):
-                    logger.warning(
-                        "%s: NaN open on %s — skipping entry.", ticker, current_date,
-                    )
-                else:
-                    sig = signal_map[prev_date][0]
-                    entry_price = float(row["Open"]) * (1 + self.slippage_pct)
-                    hard_stop = entry_price * (1 - self.hard_stop_pct)
-                    strategy_stop = sig.stop_loss if sig.stop_loss else hard_stop
-                    stop_loss = max(strategy_stop, hard_stop)
-
-                    risk_amount = capital * self.risk_per_trade
-                    risk_per_share = entry_price - stop_loss
-                    if risk_per_share <= 0:
-                        logger.warning(
-                            "%s: risk_per_share <= 0 (entry=%.2f, sl=%.2f). Skipping entry.",
-                            ticker, entry_price, stop_loss,
-                        )
-                    elif capital < entry_price:
-                        logger.warning(
-                            "%s: capital (%.0f) below one-share cost (%.2f). Skipping entry.",
-                            ticker, capital, entry_price,
-                        )
-                    else:
-                        shares = max(1, int(risk_amount / risk_per_share))
-                        cost = shares * entry_price
-                        if cost > capital:
-                            shares = max(1, int(capital / entry_price))
-                            cost = shares * entry_price
-
-                        capital -= cost
-                        open_trade = Trade(
-                            ticker=ticker,
-                            strategy=strategy_name,
-                            entry_date=current_date,
-                            entry_price=entry_price,
-                            shares=shares,
-                            stop_loss=round(stop_loss, 2),
-                        )
-
-            # Track equity
+            # --- Exit, the entry bar included ---
             if open_trade is not None:
-                close = float(row["Close"])
-                if pd.isna(close):
-                    equity.append(capital)
-                else:
-                    unrealized = (close - open_trade.entry_price) * open_trade.shares
-                    equity.append(capital + unrealized + open_trade.entry_price * open_trade.shares)
-            else:
+                fill = self._exit_fill(open_trade, row, current_date)
+                if fill is not None:
+                    price, reason = fill
+                    capital += open_trade.close(
+                        current_date, price * (1 - self.slippage_pct), reason, self.commission_pct
+                    )
+                    trades.append(open_trade)
+                    open_trade = None
+
+            # Track equity; a bar without a close keeps the last known price
+            if not pd.isna(row["Close"]):
+                last_close = float(row["Close"])
+            if open_trade is None:
                 equity.append(capital)
+            else:
+                mark = open_trade.entry_price if last_close is None else last_close
+                equity.append(capital + mark * open_trade.shares)
 
             prev_date = current_date
 
-        # Close any remaining open position at last bar
+        # Close any remaining open position at the last valid close
         if open_trade is not None:
             last_date = df.index[-1]
             if isinstance(last_date, pd.Timestamp):
                 last_date = last_date.to_pydatetime()
-            # Last bar may hold a NaN close (suspended final day) — use the
-            # most recent valid close instead of poisoning P/L with NaN.
-            valid = df["Close"].dropna()
-            last_close = float(valid.iloc[-1]) if len(valid) else float(open_trade.entry_price)
-            open_trade.close(last_date, last_close * (1 - self.slippage_pct), "END_OF_DATA")
-            self._charge_commission(open_trade, self.commission_pct)
-            capital += (open_trade.entry_price * open_trade.shares) + open_trade.pnl
+            mark = open_trade.entry_price if last_close is None else last_close
+            capital += open_trade.close(
+                last_date, mark * (1 - self.slippage_pct), "END_OF_DATA", self.commission_pct
+            )
             trades.append(open_trade)
             # Last equity point tracked raw close; align it with realized capital
             equity[-1] = capital
@@ -322,16 +270,71 @@ class Backtester:
             strategy_name=strategy_name,
             start_date=str(df.index[0].date()),
             end_date=str(df.index[-1].date()),
+            periods_per_year=self._periods_per_year(df.index),
         )
 
     @staticmethod
-    def _charge_commission(trade: Trade, commission_pct: float) -> None:
-        """Deduct commission from a closed trade and fold it into pnl_pct so
-        avg_win/avg_loss reflect true net performance (pnl_pct was computed
-        commission-free inside Trade.close)."""
-        trade.pnl -= commission_pct * trade.entry_price * trade.shares
-        cost = trade.entry_price * trade.shares
-        trade.pnl_pct = trade.pnl / cost if cost > 0 else 0.0
+    def _periods_per_year(index: pd.Index) -> int:
+        """Bars per year; the median gap ignores holidays such as Golden Week."""
+        gap = index.to_series().diff().median()
+        return 52 if not pd.isna(gap) and gap >= pd.Timedelta(days=4) else 252
+
+    def _enter(
+        self,
+        signal: Signal,
+        bar_open: float,
+        date: datetime,
+        capital: float,
+        ticker: str,
+        strategy_name: str,
+    ) -> Trade | None:
+        """Size and open a trade at this bar's open, or None if it cannot fit."""
+        if pd.isna(bar_open):
+            logger.warning("%s: NaN open on %s — skipping entry.", ticker, date)
+            return None
+        entry_price = float(bar_open) * (1 + self.slippage_pct)
+        hard_stop = entry_price * (1 - self.hard_stop_pct)
+        stop_loss = max(signal.stop_loss or hard_stop, hard_stop)
+        risk_per_share = entry_price - stop_loss
+        if risk_per_share <= 0:
+            logger.warning(
+                "%s: risk_per_share <= 0 (entry=%.2f, sl=%.2f). Skipping entry.",
+                ticker, entry_price, stop_loss,
+            )
+            return None
+        shares = min(
+            int(capital * self.risk_per_trade / risk_per_share),
+            int(capital / (entry_price * (1 + self.commission_pct))),
+        )
+        if shares == 0:
+            logger.info("%s: one share exceeds the risk or cash limit. Skipping entry.", ticker)
+            return None
+        return Trade(
+            ticker=ticker,
+            strategy=strategy_name,
+            entry_date=date,
+            entry_price=entry_price,
+            shares=shares,
+            stop_loss=round(stop_loss, 2),
+            entry_fee=self.commission_pct * entry_price * shares,
+        )
+
+    def _exit_fill(
+        self, trade: Trade, row: pd.Series, date: datetime
+    ) -> tuple[float, str] | None:
+        """Return (price before slippage, reason) if this bar closes the trade."""
+        bar_open = float(row["Open"])
+        # Stop-loss first (worst case): a gap down below it exits at the open
+        if row["Low"] <= trade.stop_loss:
+            return min(bar_open, trade.stop_loss), "STOP_LOSS"
+        if self.take_profit_pct > 0:
+            target = trade.entry_price * (1 + self.take_profit_pct)
+            if row["High"] >= target:
+                return max(bar_open, target), "TAKE_PROFIT"
+        held = (date - trade.entry_date).days
+        if 0 < self.max_holding_days <= held and not pd.isna(row["Close"]):
+            return float(row["Close"]), "MAX_HOLD"
+        return None
 
     def _compute_metrics(
         self,
@@ -341,6 +344,7 @@ class Backtester:
         strategy_name: str,
         start_date: str,
         end_date: str,
+        periods_per_year: int = 252,
     ) -> BacktestResult:
         """Compute performance metrics from trade list and equity curve."""
         total = len(trades)
@@ -356,10 +360,10 @@ class Backtester:
         gross_loss = abs(sum(t.pnl for t in losers))
         profit_factor = 0.0 if total == 0 else (gross_profit / gross_loss if gross_loss > 0 else float("inf"))
 
-        # Sharpe ratio (annualized, assuming daily returns)
+        # Sharpe ratio, annualized from the bar interval
         returns = equity_curve.pct_change().dropna()
         if len(returns) > 1 and returns.std() > 0:
-            sharpe = (returns.mean() / returns.std()) * np.sqrt(252)
+            sharpe = (returns.mean() / returns.std()) * np.sqrt(periods_per_year)
         else:
             sharpe = 0.0
 
@@ -367,7 +371,8 @@ class Backtester:
         running_max = equity_curve.cummax()
         drawdown = equity_curve - running_max
         max_dd = abs(drawdown.min()) if len(drawdown) > 0 else 0
-        max_dd_pct = (max_dd / running_max.max()) if running_max.max() > 0 else 0
+        # Each point against its own peak: a later, higher peak must not dilute it
+        max_dd_pct = abs((drawdown / running_max).min()) if len(drawdown) > 0 else 0
 
         # CAGR
         final = float(equity_curve.iloc[-1]) if len(equity_curve) > 0 else self.initial_capital

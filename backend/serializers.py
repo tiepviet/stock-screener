@@ -108,6 +108,7 @@ def signal_dict(signal: Signal) -> dict[str, Any]:
             "price": signal.price,
             "stop_loss": signal.stop_loss,
             "metadata": signal.metadata,
+            "is_latest": signal.is_latest,
         }
     )
 
@@ -122,6 +123,9 @@ def confirmed_signal_dict(signal: ConfirmedSignal) -> dict[str, Any]:
             "entry_price": signal.entry_price,
             "price": signal.entry_price,
             "stop_loss": signal.stop_loss,
+            "date": signal.daily_signal.date,
+            "is_latest": signal.daily_signal.is_latest,
+            "weekly_trend": signal.weekly_trend,
             "weekly_confirmed": signal.weekly_confirmed,
             "confidence": signal.confidence,
             "daily_signal": signal_dict(signal.daily_signal),

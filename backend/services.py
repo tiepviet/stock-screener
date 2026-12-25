@@ -37,6 +37,7 @@ from src.stock_screener.technical_engine import (
     TechnicalEngine,
     TrendBreakdownSellStrategy,
     VolumeBreakoutStrategy,
+    scan_strategies,
 )
 
 logger = logging.getLogger(__name__)
@@ -204,10 +205,7 @@ def screen_fundamentals(
         with provider_slot():
             screener = FundamentalScreener(get_loader())
             result = screener.screen(tickers, conditions)
-            errors = [
-                {"ticker": ticker, "error": message}
-                for ticker, message in getattr(screener, "last_errors", {}).items()
-            ]
+            errors = _error_rows(screener.last_errors)
     except ProviderBusyError:
         raise
     except ValueError as exc:
@@ -225,6 +223,10 @@ def _records_from_fundamental_frame(frame: pd.DataFrame) -> list[dict[str, Any]]
         {str(key): value for key, value in row.items()}
         for row in frame.to_dict(orient="records")
     ]
+
+
+def _error_rows(errors: dict[str, str]) -> list[dict[str, str]]:
+    return [{"ticker": ticker, "error": message} for ticker, message in errors.items()]
 
 
 def _strategy(name: str, payload: Any) -> Any:
@@ -256,10 +258,7 @@ def scan_signals(payload: Any) -> tuple[list[Any], list[dict[str, str]]]:
 
     def scan_one(ticker: str) -> list[Any]:
         frame = fetch_enriched(loader, ticker, payload.lookback_days, start=start, end=end)
-        found: list[Any] = []
-        for strategy in strategies:
-            found.extend(strategy.generate_signals(frame, ticker))
-        return found
+        return scan_strategies(frame, ticker, strategies)
 
     # A provider failure for one symbol should not discard successful symbols.
     with ThreadPoolExecutor(max_workers=min(len(payload.tickers), 8)) as pool:
@@ -281,19 +280,27 @@ def position_plans(
     risk_per_trade: float,
     hard_stop_pct: float,
 ) -> list[PositionPlan]:
-    """Size BUY signals using the same risk manager as the legacy UI."""
+    """Size the BUY signals that can still be acted on, one per ticker.
 
+    Older signals stay in the log: their entry price is gone.
+    """
+
+    actionable = {
+        signal.ticker: signal
+        for signal in signals
+        if signal.is_latest and signal.signal_type.value == "BUY"
+    }
     try:
         return RiskManager(
             total_capital=capital,
             risk_per_trade=risk_per_trade,
             hard_stop_pct=hard_stop_pct,
-        ).batch_positions([signal for signal in signals if signal.signal_type.value == "BUY"])
+        ).batch_positions(list(actionable.values()))
     except ValueError as exc:
         raise ServiceError(str(exc)) from exc
 
 
-def smart_screen(payload: Any, user_id: int) -> list[Any]:
+def smart_screen(payload: Any, user_id: int) -> tuple[list[Any], list[dict[str, str]]]:
     tickers = list(payload.tickers)
     if payload.watchlist_only:
         from src.stock_screener import user_store
@@ -302,7 +309,7 @@ def smart_screen(payload: Any, user_id: int) -> list[Any]:
         if watchlist:
             tickers = [ticker for ticker in tickers if ticker in watchlist]
     if not tickers:
-        return []
+        return [], []
 
     default_weights = {
         "roe": 0.25,
@@ -315,12 +322,14 @@ def smart_screen(payload: Any, user_id: int) -> list[Any]:
     weights = {**default_weights, **(payload.weights or {})}
     try:
         with provider_slot():
-            return ScreenChainer(loader=get_loader(), weights=weights).run(
+            chainer = ScreenChainer(loader=get_loader(), weights=weights)
+            results = chainer.run(
                 tickers,
                 fundamental_conditions=_conditions_from_payload(payload),
                 top_n=payload.top_n,
                 lookback_days=payload.lookback_days,
             )
+            return results, _error_rows(chainer.scan_errors)
     except ProviderBusyError:
         raise
     except ValueError as exc:
@@ -330,13 +339,15 @@ def smart_screen(payload: Any, user_id: int) -> list[Any]:
         raise ServiceError("smart screen failed") from exc
 
 
-def scan_multi_timeframe(payload: Any) -> list[Any]:
+def scan_multi_timeframe(payload: Any) -> tuple[list[Any], list[dict[str, str]]]:
     try:
         with provider_slot():
-            return MultiTimeframeConfirmer(
+            confirmer = MultiTimeframeConfirmer(
                 loader=get_loader(),
                 min_confidence=payload.min_confidence,
-            ).scan_tickers(payload.tickers, lookback_days=payload.lookback_days)
+            )
+            signals = confirmer.scan_tickers(payload.tickers, lookback_days=payload.lookback_days)
+            return signals, _error_rows(confirmer.scan_errors)
     except ProviderBusyError:
         raise
     except Exception as exc:
@@ -504,10 +515,7 @@ def run_alert_scan_with_delivery(
         return (
             results,
             dict(scanner.last_delivery),
-            [
-                {"ticker": ticker, "error": message}
-                for ticker, message in scanner.scan_errors.items()
-            ],
+            _error_rows(scanner.scan_errors),
         )
     except (ProviderBusyError, AlertDeliveryRevokedError):
         raise

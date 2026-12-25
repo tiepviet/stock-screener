@@ -27,7 +27,7 @@ class FakeScanner:
             raise RuntimeError("provider exploded")
         return {}
 
-    def deliver_results(self, results, stop_event=None, can_deliver=None) -> bool:
+    def deliver_results(self, results, stop_event=None, can_deliver=None, new_only=False) -> bool:
         type(self).calls.append("deliver")
         return True
 

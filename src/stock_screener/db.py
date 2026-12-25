@@ -72,6 +72,13 @@ CREATE TABLE IF NOT EXISTS auto_scan_state (
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS sent_alerts (
+    channel TEXT NOT NULL,
+    event   TEXT NOT NULL,
+    sent_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (channel, event)
+);
+
 CREATE TABLE IF NOT EXISTS target_rows (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id    INTEGER NOT NULL,

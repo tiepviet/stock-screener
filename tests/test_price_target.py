@@ -164,7 +164,8 @@ class TestPriceTargetEngine:
     def test_risk_reward(self) -> None:
         engine = PriceTargetEngine(swing_lookback=10)
         df = _make_ohlcv(100)
-        targets = engine.compute_all(df, "7203", entry_price=1000, stop_loss=930)
+        entry = float(df["Close"].iloc[-1])
+        targets = engine.compute_all(df, "7203", entry_price=entry, stop_loss=entry * 0.93)
         rr = targets.risk_reward
         assert rr is not None
         assert rr.risk > 0

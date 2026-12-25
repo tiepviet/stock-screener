@@ -60,11 +60,14 @@ _PLACEHOLDER_PASSWORDS = {
 }
 
 # Brute-force protection: after MAX_FAILED_ATTEMPTS failed logins for the
-# same (username, ip) pair, or MAX_ACCOUNT_FAILED_ATTEMPTS for the account,
-# further attempts are rejected until the window slides past.
+# same (username, ip) pair, further attempts are rejected until the window
+# slides past. MAX_ACCOUNT_FAILED_ATTEMPTS does the same across all addresses,
+# except for those that signed in to the account recently: otherwise anyone
+# could lock the owner out just by sending wrong passwords.
 MAX_FAILED_ATTEMPTS = 5
 MAX_ACCOUNT_FAILED_ATTEMPTS = 20
 LOCKOUT_WINDOW_MINUTES = 15
+FAMILIAR_IP_DAYS = 90
 
 
 @dataclass
@@ -201,11 +204,12 @@ def verify_user(username: str, password: str) -> UserRecord | None:
     )
 
 
-def _prune_login_attempts(conn, cutoff_iso: str) -> None:
-    """Delete attempt rows older than the cutoff. Called on each record."""
+def _prune_login_attempts(conn, failed_before: str, success_before: str) -> None:
+    """Delete rows no rule reads any more. Called on each record."""
     conn.execute(
-        "DELETE FROM login_attempts WHERE attempted_at < ?",
-        (cutoff_iso,),
+        "DELETE FROM login_attempts "
+        "WHERE attempted_at < CASE success WHEN 1 THEN ? ELSE ? END",
+        (success_before, failed_before),
     )
 
 
@@ -227,14 +231,35 @@ def _account_failed_count(conn, username: str, since_iso: str) -> int:
     return int(row["n"])
 
 
+def _is_locked(conn, username: str, ip: str, failed_since: str, familiar_since: str) -> bool:
+    if _failed_count(conn, username, ip, failed_since) >= MAX_FAILED_ATTEMPTS:
+        return True
+    if _account_failed_count(conn, username, failed_since) < MAX_ACCOUNT_FAILED_ATTEMPTS:
+        return False
+    familiar = conn.execute(
+        "SELECT 1 FROM login_attempts "
+        "WHERE username = ? AND ip = ? AND success = 1 AND attempted_at >= ? LIMIT 1",
+        (username, ip, familiar_since),
+    ).fetchone()
+    return familiar is None
+
+
+def clear_failed_logins(username: str) -> int:
+    """Lift a lockout from the server shell. Returns the failures removed."""
+    with db.connect() as conn:
+        return conn.execute(
+            "DELETE FROM login_attempts WHERE username = ? AND success = 0", (username,)
+        ).rowcount
+
+
 def attempt_login(
     username: str, password: str, ip: str = "unknown"
 ) -> tuple[UserRecord | None, str | None]:
     """Rate-limited credential check. Returns (record, error).
 
     ``error`` is None on success, "invalid" for wrong credentials, or
-    "locked" when too many failures accumulated for this (username, ip)
-    pair or account-wide threshold. Every attempt is recorded so the lockout
+    "locked" when too many failures accumulated (see ``_is_locked``). Every
+    attempt is recorded so the lockout
     window slides.
     """
     username = (username or "").strip()
@@ -248,16 +273,13 @@ def attempt_login(
 
     now = datetime.now(timezone.utc)  # noqa: UP017
     window_start = (now - timedelta(minutes=LOCKOUT_WINDOW_MINUTES)).isoformat()
+    familiar_since = (now - timedelta(days=FAMILIAR_IP_DAYS)).isoformat()
 
     # Keep the database lock short. Bcrypt is intentionally CPU-expensive;
     # holding the process-wide SQLite lock across it serializes unrelated API
     # requests and turns concurrent login attempts into a denial-of-service.
     with db.connect() as conn:
-        if (
-            _failed_count(conn, username, ip, window_start) >= MAX_FAILED_ATTEMPTS
-            or _account_failed_count(conn, username, window_start)
-            >= MAX_ACCOUNT_FAILED_ATTEMPTS
-        ):
+        if _is_locked(conn, username, ip, window_start, familiar_since):
             logger.warning(
                 "Login rate-limited for user '%s' ip=%s (too many failures in %dm)",
                 username, ip, LOCKOUT_WINDOW_MINUTES,
@@ -269,18 +291,14 @@ def attempt_login(
     # Recheck after bcrypt so concurrent failures cannot all bypass the
     # threshold. The insert and prune remain one short transaction.
     with db.connect() as conn:
-        if (
-            _failed_count(conn, username, ip, window_start) >= MAX_FAILED_ATTEMPTS
-            or _account_failed_count(conn, username, window_start)
-            >= MAX_ACCOUNT_FAILED_ATTEMPTS
-        ):
+        if _is_locked(conn, username, ip, window_start, familiar_since):
             return None, "locked"
         conn.execute(
             "INSERT INTO login_attempts (username, ip, success, attempted_at) "
             "VALUES (?, ?, ?, ?)",
             (username, ip, 1 if rec is not None else 0, now.isoformat()),
         )
-        _prune_login_attempts(conn, window_start)
+        _prune_login_attempts(conn, window_start, familiar_since)
     return (rec, None) if rec is not None else (None, "invalid")
 
 
@@ -482,6 +500,8 @@ def _cli(argv: list[str]) -> int:
         "revoke-alerts", help="Prevent a user from sending external alerts"
     )
     p_revoke.add_argument("username")
+    p_unlock = sub.add_parser("unlock", help="Lift a login lockout")
+    p_unlock.add_argument("username")
 
     args = parser.parse_args(argv)
     db.init_db()
@@ -503,6 +523,10 @@ def _cli(argv: list[str]) -> int:
         set_alert_capability(user.id, args.cmd == "grant-alerts")
         state = "enabled" if args.cmd == "grant-alerts" else "disabled"
         print(f"Alert delivery {state} for '{user.username}'")
+        return 0
+
+    if args.cmd == "unlock":
+        print(f"Removed {clear_failed_logins(args.username)} failed login(s)")
         return 0
 
     if args.cmd == "change-password":

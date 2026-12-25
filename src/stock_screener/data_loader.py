@@ -18,15 +18,20 @@ from abc import ABC, abstractmethod
 from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
 from . import db
 
 logger = logging.getLogger(__name__)
+
+JST = ZoneInfo("Asia/Tokyo")
+# TSE closes at 15:30; free quotes lag by about 20 minutes.
+SESSION_FINAL_TIME = "16:00"
 
 
 def jst_now() -> datetime:
@@ -35,9 +40,20 @@ def jst_now() -> datetime:
     The server may run in any timezone (Render defaults to UTC); trading
     windows, cache freshness and scan dates must be judged in JST.
     """
-    from zoneinfo import ZoneInfo
+    return datetime.now(JST)
 
-    return datetime.now(ZoneInfo("Asia/Tokyo"))
+
+def finished_bars(df: pd.DataFrame) -> pd.DataFrame:
+    """Drop today's daily bar while the session can still change it.
+
+    A breakout seen at 10:00 may be gone by the close, so signals are only
+    read from sessions that are over.
+    """
+    now = jst_now()
+    if df.empty or f"{now:%H:%M}" >= SESSION_FINAL_TIME or df.index[-1].date() < now.date():
+        return df
+    return df.iloc[:-1]
+
 
 # Matches the trailing "{start}_{end}_{interval}" part of an OHLCV cache
 # filename (e.g. "..._7203_T_2026-01-01_2026-08-17_1d.parquet").
@@ -63,10 +79,9 @@ try:
 except OSError:
     pass
 
-# Cache schema version. v1 stored dividend_yield as a percentage (e.g. 3.72)
-# and had no version marker; v2 stores the raw fraction (e.g. 0.0372) and is
-# identified by the `.v2.json` suffix so the value is never re-interpreted.
-FUND_CACHE_VERSION = 2
+# Cache schema version, part of the file name. v3 stores dividend_yield as a
+# fraction (0.0372); v1 (no suffix) and v2 hold percentages and are never read.
+FUND_CACHE_VERSION = 3
 
 # In-memory cache for fundamentals to avoid repeated disk reads
 _fund_cache_mem: OrderedDict[str, tuple[datetime, dict]] = OrderedDict()
@@ -322,7 +337,7 @@ class YFinanceDataLoader(BaseDataLoader):
         Args:
             ticker: Raw ticker (e.g. '7203').
             start: Start date 'YYYY-MM-DD'.
-            end: End date 'YYYY-MM-DD'.
+            end: Last date to include, 'YYYY-MM-DD'.
             interval: Bar interval.
 
         Returns:
@@ -348,10 +363,13 @@ class YFinanceDataLoader(BaseDataLoader):
                 cache.unlink(missing_ok=True)
 
         logger.info("Fetching OHLCV: %s [%s -> %s]", normalized, start, end)
+        # yfinance excludes ``end`` itself; without the extra day a scan after
+        # the close would silently miss today's bar.
+        provider_end = (date.fromisoformat(end) + timedelta(days=1)).isoformat()
         try:
             with provider_io_slot():
                 data = yf.download(
-                    normalized, start=start, end=end, interval=interval, progress=False
+                    normalized, start=start, end=provider_end, interval=interval, progress=False
                 )
         except ProviderBusyError:
             raise
@@ -440,16 +458,15 @@ class YFinanceDataLoader(BaseDataLoader):
     def _write_fund_cache(self, ticker: str, data: dict[str, Any]) -> None:
         """Write fundamentals to disk + memory cache.
 
-        v1 caches (no version suffix) are dropped — v1 could not distinguish
-        a legacy percentage dividend_yield from a genuine yield > 10%.
+        Files from older cache versions are removed.
         """
         data_with_ts = {**data, "_cached_at": datetime.now().isoformat()}
         path = self._fund_cache_path(ticker)
         try:
             _atomic_write_text(path, json.dumps(data_with_ts, default=str))
             enforce_cache_quota()
-            legacy = FUND_CACHE_DIR / f"{ticker.replace('.', '_')}.json"
-            legacy.unlink(missing_ok=True)
+            for old in ("", ".v2"):
+                (FUND_CACHE_DIR / f"{ticker.replace('.', '_')}{old}.json").unlink(missing_ok=True)
         except Exception:
             logger.debug("Fund cache write failed for %s", ticker)
         with _FUND_CACHE_LOCK:
@@ -491,12 +508,14 @@ class YFinanceDataLoader(BaseDataLoader):
         if info is None:
             result = {k: None for k in ("pe", "pb", "roe", "eps", "dividend_yield", "market_cap", "sector", "industry")}
         else:
+            # Yahoo reports this one ratio in percent (2.82), unlike ROE (0.116)
+            dividend_pct = info.get("dividendYield")
             result = {
                 "pe": info.get("trailingPE"),
                 "pb": info.get("priceToBook"),
                 "roe": info.get("returnOnEquity"),
                 "eps": info.get("trailingEps"),
-                "dividend_yield": info.get("dividendYield"),
+                "dividend_yield": None if dividend_pct is None else dividend_pct / 100,
                 "market_cap": info.get("marketCap"),
                 "sector": info.get("sector"),
                 "industry": info.get("industry"),

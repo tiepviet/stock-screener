@@ -59,7 +59,8 @@ class RiskReward:
 
     def __post_init__(self) -> None:
         self.risk = abs(self.entry - self.stop_loss)
-        self.reward = abs(self.target - self.entry)
+        direction = 1 if self.stop_loss < self.entry else -1  # stop above = short
+        self.reward = max(0.0, direction * (self.target - self.entry))
         self.ratio = round(self.reward / self.risk, 2) if self.risk > 0 else 0.0
 
 

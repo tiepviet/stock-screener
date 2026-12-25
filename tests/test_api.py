@@ -158,3 +158,111 @@ def test_portfolio_duplicate_and_missing_position_errors(api_client: TestClient)
         headers=_headers(token),
         json={"exit_price": 2000, "reason": "MANUAL"},
     ).status_code == 404
+
+
+def test_position_plans_use_only_fresh_signals_once_per_ticker(
+    api_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import pandas as pd
+
+    from backend import services
+
+    index = pd.bdate_range("2024-01-01", periods=60)
+    frame = pd.DataFrame(
+        {"Open": 100.0, "High": 101.0, "Low": 99.0, "Close": 100.0, "Volume": 1000.0}, index=index
+    )
+
+    class EveryBar(services.VolumeBreakoutStrategy):
+        def generate_signals(self, df, ticker):
+            kind = services.scan_strategies.__globals__["SignalType"].BUY
+            signal = services.scan_strategies.__globals__["Signal"]
+            return [
+                signal(ticker, kind, "Every", day.to_pydatetime(), 100.0, 95.0) for day in df.index
+            ]
+
+    def fetch(self, ticker, *args):
+        if ticker == "6758":
+            raise RuntimeError("provider down")
+        return frame
+
+    monkeypatch.setattr(services.YFinanceDataLoader, "fetch_ohlcv", fetch)
+    monkeypatch.setattr(services, "_strategy", lambda name, payload: EveryBar())
+    headers = _headers(_login(api_client))
+    body = api_client.post(
+        "/api/v1/signals/scans",
+        headers=headers,
+        json={"tickers": ["7203", "6758"], "strategies": ["VolumeBreakout", "PullbackMA"]},
+    ).json()
+    assert body["count"] == 120
+    assert [(p["ticker"], p["signal_date"][:10]) for p in body["position_plans"]] == [
+        ("7203", str(index[-1].date()))
+    ]
+
+    mtf = api_client.post(
+        "/api/v1/signals/multi-timeframe", headers=headers, json={"tickers": ["6758"]}
+    ).json()
+    assert mtf["errors"] == [{"ticker": "6758", "error": "data unavailable"}]
+
+
+def test_one_account_cannot_hold_every_scan_slot(
+    api_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from backend import dependencies
+
+    headers = _headers(_login(api_client))
+    user = auth.get_by_username("alice")
+    url, body = "/api/v1/backtests", {"ticker": "7203"}
+    monkeypatch.setitem(dependencies._active_scans, user.id, dependencies.MAX_SCANS_PER_USER)
+    busy = api_client.post(url, headers=headers, json=body)
+    assert (busy.status_code, busy.headers["retry-after"]) == (503, "5")
+    monkeypatch.delitem(dependencies._active_scans, user.id)
+
+    def fail(payload):
+        assert dependencies._active_scans[user.id] == 1
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr("backend.services.run_backtest", fail)
+    with pytest.raises(RuntimeError, match="boom"):
+        api_client.post(url, headers=headers, json=body)
+    assert not dependencies._active_scans  # the slot is released on failure too
+
+
+def test_failed_portfolio_alert_is_retried(
+    api_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    headers = _headers(_login(api_client))
+    user = auth.get_by_username("alice")
+    auth.set_alert_capability(user.id, True)
+    position = {"ticker": "7203", "shares": 10, "entry_price": 100, "stop_loss": 95, "sector": "Autos"}
+    url = "/api/v1/portfolio/positions"
+    below = api_client.post(url, headers=headers, json={**position, "take_profit_levels": [90]})
+    assert below.status_code == 422
+    added = api_client.post(url, headers=headers, json={**position, "take_profit_levels": [110]})
+    assert added.status_code == 201
+
+    monkeypatch.setenv("SLACK_WEBHOOK_URL", "https://hooks.slack.com/services/x")
+    monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
+    outcomes, sent = [False, True, True], []
+
+    def send(self, text: str) -> bool:
+        sent.append(text)
+        return outcomes[len(sent) - 1]
+
+    monkeypatch.setattr("backend.main.SlackSender.send", send)
+    prices = iter([111.0, 105.0, None])
+    monkeypatch.setattr(
+        portfolio.PortfolioTracker, "_fetch_latest_price", staticmethod(lambda t: next(prices))
+    )
+
+    def check() -> dict:
+        return api_client.post(
+            "/api/v1/portfolio/check", headers=headers, json={"send_alerts": True}
+        ).json()
+
+    assert check()["alerts_sent"]["slack"] is False
+    assert check()["alerts_sent"]["slack"] is True
+    third = check()
+    assert third["stale_prices"] == ["7203"]
+    assert third["active_alerts"] == ["7203 ¥105: take-profit ¥110 reached"]
+    assert len(sent) == 2
+    assert "take-profit ¥110 reached" in sent[1]

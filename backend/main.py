@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
+from anyio import CapacityLimiter, to_thread
 from fastapi import APIRouter, Body, Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -37,7 +38,7 @@ from src.stock_screener.profit_target import TargetRow, calculate_exit_price, su
 from src.stock_screener.watchlist import canonical_ticker
 
 from . import services
-from .dependencies import CurrentUser, client_ip, get_current_user
+from .dependencies import CurrentUser, client_ip, get_current_user, scan_user
 from .models import (
     AlertChannelTestRequest,
     AlertScanRequest,
@@ -79,6 +80,9 @@ from .serializers import (
 
 logger = logging.getLogger(__name__)
 API_PREFIX = "/api/v1"
+# bcrypt is slow on purpose: extra logins queue on the event loop here instead
+# of taking the worker threads that every other endpoint needs.
+_LOGIN_LIMITER = CapacityLimiter(4)
 
 
 def _health_payload() -> dict[str, Any]:
@@ -412,11 +416,12 @@ def _register_routes(router: APIRouter) -> None:
     @router.post("/auth/login", response_model=LoginResponse, tags=["auth"])
     async def login(payload: LoginRequest, request: Request) -> LoginResponse:
         try:
-            record, error = await run_in_threadpool(
+            record, error = await to_thread.run_sync(
                 auth.attempt_login,
                 payload.username,
                 payload.password,
                 client_ip(request),
+                limiter=_LOGIN_LIMITER,
             )
         except Exception as exc:
             logger.exception("Login failed unexpectedly")
@@ -683,7 +688,7 @@ def _register_routes(router: APIRouter) -> None:
     @router.post("/screeners/fundamental", tags=["screeners"])
     def fundamental_screen(
         payload: FundamentalScreenRequest,
-        user: CurrentUser = Depends(get_current_user),
+        user: CurrentUser = Depends(scan_user),
     ) -> dict[str, Any]:
         rows, errors = services.screen_fundamentals(payload, user.id)
         rows = safe_value(rows)
@@ -692,15 +697,16 @@ def _register_routes(router: APIRouter) -> None:
     @router.post("/screeners/smart", tags=["screeners"])
     def smart_screen(
         payload: SmartScreenRequest,
-        user: CurrentUser = Depends(get_current_user),
+        user: CurrentUser = Depends(scan_user),
     ) -> dict[str, Any]:
-        results = safe_value([item.__dict__ for item in services.smart_screen(payload, user.id)])
-        return {"results": results, "rows": results, "count": len(results)}
+        ranked, errors = services.smart_screen(payload, user.id)
+        results = safe_value([item.__dict__ for item in ranked])
+        return {"results": results, "rows": results, "count": len(results), "errors": errors}
 
     @router.post("/signals/scans", tags=["signals"])
     def signal_scan(
         payload: SignalScanRequest,
-        _user: CurrentUser = Depends(get_current_user),
+        _user: CurrentUser = Depends(scan_user),
     ) -> dict[str, Any]:
         signals, errors = services.scan_signals(payload)
         serialized = [signal_dict(signal) for signal in signals]
@@ -728,10 +734,11 @@ def _register_routes(router: APIRouter) -> None:
     @router.post("/signals/multi-timeframe", tags=["signals"])
     def mtf_scan(
         payload: MultiTimeframeRequest,
-        _user: CurrentUser = Depends(get_current_user),
+        _user: CurrentUser = Depends(scan_user),
     ) -> dict[str, Any]:
-        results = [confirmed_signal_dict(item) for item in services.scan_multi_timeframe(payload)]
-        return {"signals": results, "results": results, "count": len(results)}
+        confirmed, errors = services.scan_multi_timeframe(payload)
+        results = [confirmed_signal_dict(item) for item in confirmed]
+        return {"signals": results, "results": results, "count": len(results), "errors": errors}
 
     # ------------------------------------------------------------------
     # Earnings, targets and backtesting
@@ -739,7 +746,7 @@ def _register_routes(router: APIRouter) -> None:
     @router.post("/earnings/checks", tags=["earnings"])
     def earnings_check(
         payload: EarningsRequest,
-        _user: CurrentUser = Depends(get_current_user),
+        _user: CurrentUser = Depends(scan_user),
     ) -> dict[str, Any]:
         results, safe_tickers, risky_tickers = services.check_earnings(payload)
         serialized = safe_value(results)
@@ -820,7 +827,7 @@ def _register_routes(router: APIRouter) -> None:
     @router.post("/backtests", tags=["backtest"])
     def run_backtest_endpoint(
         payload: BacktestRequest,
-        _user: CurrentUser = Depends(get_current_user),
+        _user: CurrentUser = Depends(scan_user),
     ) -> dict[str, Any]:
         result = backtest_dict(services.run_backtest(payload))
         return {"result": result, "metrics": result, **result}
@@ -911,33 +918,37 @@ def _register_routes(router: APIRouter) -> None:
 
     @router.post("/portfolio/refresh-prices", tags=["portfolio"])
     def refresh_portfolio_prices(
-        user: CurrentUser = Depends(get_current_user),
+        user: CurrentUser = Depends(scan_user),
     ) -> dict[str, Any]:
         tracker = services.portfolio_tracker(user.id, _portfolio_settings(user))
-        tracker.update_prices()
+        stale = tracker.update_prices()
         tracker._load()
-        return _portfolio_response(tracker)
+        return {**_portfolio_response(tracker), "stale_prices": stale}
 
     @router.post("/portfolio/check", tags=["portfolio"])
     def check_portfolio(
         payload: PortfolioCheckRequest | None = Body(default=None),
-        user: CurrentUser = Depends(get_current_user),
+        user: CurrentUser = Depends(scan_user),
     ) -> dict[str, Any]:
         request = payload or PortfolioCheckRequest()
         if request.send_alerts:
             _require_alert_delivery(user)
         tracker = services.portfolio_tracker(user.id, _portfolio_settings(user))
+        stale: list[str] = []
         if request.refresh_prices:
-            tracker.update_prices()
+            stale = tracker.update_prices()
             tracker._load()
         with tracker.transaction() as locked:
             events = locked.full_check()
+            active = locked.active_alerts()
             response = {
                 "events": safe_value(events),
+                "active_alerts": list(active.values()),
+                "stale_prices": stale,
                 "alerts_sent": {"telegram": False, "slack": False},
                 **_portfolio_response(locked),
             }
-        if request.send_alerts and any(events.values()):
+        if request.send_alerts and active:
             # Re-read the persisted capability after any provider work so a
             # revoked account cannot send using a stale JWT identity.
             current_user = auth.get_by_username(user.username)
@@ -956,27 +967,22 @@ def _register_routes(router: APIRouter) -> None:
                 }.items()
                 if configured
             )
-            claims = tracker.claim_alert_events(events, configured_channels)
+            claims = tracker.claim_alert_events(active, configured_channels)
             if claims:
-                message = (
-                    f"Portfolio alerts: stop_loss={events['stop_losses']}, "
-                    f"trailing_stops={events['trailing_stops']}, "
-                    f"take_profits={events['take_profits']}"
-                )
                 delivery = {"telegram": False, "slack": False}
-                for channel, signature in claims.items():
-                    sender = TelegramSender() if channel == "telegram" else SlackSender()
+                for channel, keys in claims.items():
+                    message = "\n".join(["Portfolio alerts", *(active[key] for key in keys)])
                     try:
-                        sent = bool(
-                            sender.send(_telegram_html(message))
+                        sent = (
+                            TelegramSender().send(_telegram_html(message))
                             if channel == "telegram"
-                            else sender.send(message)
+                            else SlackSender().send(message)
                         )
                     except Exception:
                         logger.exception("Portfolio alert delivery failed for %s", channel)
                         sent = False
                     delivery[channel] = sent
-                    tracker.record_alert_delivery(signature, channel, delivered=sent)
+                    tracker.record_alert_delivery(channel, keys, delivered=sent)
                 response["alerts_sent"] = delivery
                 response["alerts_sent_any"] = any(delivery.values())
         return response
@@ -1023,7 +1029,7 @@ def _register_routes(router: APIRouter) -> None:
     @router.post("/alerts/scans", tags=["alerts"])
     def alert_scan(
         payload: AlertScanRequest,
-        user: CurrentUser = Depends(get_current_user),
+        user: CurrentUser = Depends(scan_user),
     ) -> dict[str, Any]:
         if payload.send_alerts:
             _require_alert_delivery(user)

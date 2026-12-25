@@ -16,7 +16,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
@@ -272,6 +272,7 @@ class PortfolioPosition:
     trailing_stop: float = 0.0         # current trailing stop price
     take_profit_levels: list[float] = field(default_factory=list)
     tp_hit: list[bool] = field(default_factory=list)  # which TPs already triggered
+    priced_at: str = ""  # when current_price was last refreshed (ISO, JST)
 
     def __post_init__(self) -> None:
         if not self.position_id:
@@ -292,6 +293,7 @@ class PortfolioPosition:
         if price < 0 or pd.isna(price):
             raise ValueError(f"Price must be a non-negative number, got {price}")
         self.current_price = price
+        self.priced_at = jst_now().isoformat(timespec="seconds")
         self.unrealized_pnl = (price - self.entry_price) * self.shares
         self.unrealized_pnl_pct = (price - self.entry_price) / self.entry_price
         if price > self.peak_price:
@@ -399,8 +401,9 @@ def _validate_position_data(position_data: dict[str, object], ticker: str) -> No
         position_data["strategy"], str
     ):
         raise ValueError("position text fields must be strings")
-    if "sector" in position_data and not isinstance(position_data["sector"], str):
-        raise ValueError("sector must be a string")
+    for field_name in ("sector", "priced_at"):
+        if field_name in position_data and not isinstance(position_data[field_name], str):
+            raise ValueError(f"{field_name} must be a string")
     if any(
         ord(char) < 32 or ord(char) == 127
         for char in f"{position_data['strategy']}{position_data['entry_date']}{position_data.get('sector', '')}"
@@ -431,55 +434,26 @@ _ALERT_CHANNELS = ("telegram", "slack")
 _ALERT_CLAIM_TTL_SECONDS = 120
 
 
-def _alert_delivery_state_from_data(
-    raw: object,
-    legacy_signature: object,
-) -> dict[str, object]:
-    """Validate persisted per-channel delivery state with legacy fallback."""
+def _alert_delivery_state_from_data(raw: object) -> dict[str, dict[str, dict[str, object]]]:
+    """Validate persisted delivery state: channel -> event key -> status."""
 
     if raw is None:
-        if legacy_signature in (None, ""):
-            return {}
-        if not isinstance(legacy_signature, str) or len(legacy_signature) > 131_072:
-            raise ValueError("legacy alert signature is invalid")
-        return {
-            "signature": legacy_signature,
-            "channels": {
-                channel: {"status": "delivered"} for channel in _ALERT_CHANNELS
-            },
-        }
+        return {}
     if not isinstance(raw, dict):
         raise ValueError("alert delivery state must be an object")
-    signature = raw.get("signature", "")
-    if not isinstance(signature, str) or len(signature) > 131_072:
-        raise ValueError("alert delivery signature is invalid")
-    raw_channels = raw.get("channels", {})
-    if not isinstance(raw_channels, dict):
-        raise ValueError("alert delivery channels must be an object")
-    channels: dict[str, dict[str, object]] = {}
-    for channel in _ALERT_CHANNELS:
-        entry = raw_channels.get(channel)
-        if entry is None:
-            continue
-        if not isinstance(entry, dict) or entry.get("status") not in {
-            "pending",
-            "delivered",
-        }:
-            raise ValueError("alert delivery channel state is invalid")
-        normalized: dict[str, object] = {"status": entry["status"]}
-        if "claimed_at" in entry:
-            claimed_at = entry["claimed_at"]
-            if isinstance(claimed_at, bool) or not isinstance(claimed_at, (int, float)):
-                raise ValueError("alert delivery claim timestamp is invalid")
-            if not math.isfinite(float(claimed_at)):
-                raise ValueError("alert delivery claim timestamp is invalid")
-            normalized["claimed_at"] = float(claimed_at)
-        channels[channel] = normalized
-    if not signature:
-        if channels:
-            raise ValueError("alert delivery channels require a signature")
+    if "signature" in raw:
+        # Written before events were tracked one by one; it cannot be split
+        # into events, so what is still active is announced once more.
         return {}
-    return {"signature": signature, "channels": channels}
+    for channel, entries in raw.items():
+        if channel not in _ALERT_CHANNELS or not isinstance(entries, dict):
+            raise ValueError("alert delivery channel state is invalid")
+        for entry in entries.values():
+            if not isinstance(entry, dict) or entry.get("status") not in {"pending", "delivered"}:
+                raise ValueError("alert delivery event state is invalid")
+            if "claimed_at" in entry:
+                _finite_json_number(entry["claimed_at"], "claimed_at")
+    return raw
 
 
 def _atomic_mutation(method):
@@ -539,8 +513,7 @@ class PortfolioTracker:
         self.closed_trades: list[dict] = []
         self.recovered_corrupt_file: str | None = None
         self.storage_error: str | None = None
-        self.last_alert_signature = ""
-        self.alert_delivery_state: dict[str, object] = {}
+        self.alert_delivery_state: dict[str, dict[str, dict[str, object]]] = {}
         self._transaction_active = False
         self._load()
 
@@ -587,7 +560,6 @@ class PortfolioTracker:
         self.closed_trades = []
         self.recovered_corrupt_file = None
         self.storage_error = None
-        self.last_alert_signature = ""
         self.alert_delivery_state = {}
         path = self.portfolio_file
         marker = self._unavailable_marker()
@@ -661,11 +633,7 @@ class PortfolioTracker:
             self.positions = loaded
             self.closed_trades = normalized_trades
             self.alert_delivery_state = _alert_delivery_state_from_data(
-                data.get("alert_delivery"),
-                data.get("last_alert_signature", ""),
-            )
-            self.last_alert_signature = str(
-                self.alert_delivery_state.get("signature", "")
+                data.get("alert_delivery")
             )
         except (TypeError, ValueError, OverflowError, KeyError, json.JSONDecodeError) as exc:
             logger.warning("Portfolio file %s is invalid: %s", path.name, type(exc).__name__)
@@ -687,7 +655,6 @@ class PortfolioTracker:
         data = {
             "positions": {t: asdict(p) for t, p in self.positions.items()},
             "closed_trades": self.closed_trades,
-            "last_alert_signature": self.last_alert_signature,
             "alert_delivery": self.alert_delivery_state,
             "updated_at": datetime.now().isoformat(),
         }
@@ -981,131 +948,76 @@ class PortfolioTracker:
 
     # --- Monitoring ---
 
-    def _alert_signature(self, events: dict[str, object]) -> str:
-        """Include position lifecycle IDs so a reopened position alerts anew."""
+    def active_alerts(self) -> dict[str, str]:
+        """Every condition worth telling the user about now: event key -> text.
 
-        lifecycle = {
-            ticker: position.position_id
-            for ticker, position in sorted(self.positions.items())
-        }
-        return json.dumps(
-            {"events": events, "positions": lifecycle},
-            sort_keys=True,
-            separators=(",", ":"),
-            default=str,
-        )
+        A take-profit stays active once hit, so a failed delivery is retried
+        even after the price falls back. Keys carry the position ID (a reopened
+        position alerts anew) and the target price (so do recalculated targets).
+        """
 
-    def _claim_alert_events_unlocked(
-        self,
-        events: dict[str, object],
-        channels: tuple[str, ...],
-    ) -> dict[str, str]:
-        if not events or not any(bool(value) for value in events.values()):
-            return {}
-        selected = tuple(dict.fromkeys(channels))
-        if not selected or any(channel not in _ALERT_CHANNELS for channel in selected):
-            return {}
-        signature = self._alert_signature(events)
-        if self.alert_delivery_state.get("signature") != signature:
-            self.alert_delivery_state = {"signature": signature, "channels": {}}
-            self.last_alert_signature = signature
-        channel_state = self.alert_delivery_state.setdefault("channels", {})
+        alerts: dict[str, str] = {}
+        for ticker, pos in self.positions.items():
+            price = f"{ticker} ¥{pos.current_price:,.0f}"
+            if 0 < pos.current_price <= pos.stop_loss:
+                alerts[f"{pos.position_id}:stop_loss"] = (
+                    f"{price}: stop-loss ¥{pos.stop_loss:,.0f}"
+                )
+            if pos.check_trailing_stop():
+                alerts[f"{pos.position_id}:trailing_stop"] = (
+                    f"{price}: trailing stop ¥{pos.trailing_stop:,.0f}"
+                )
+            for level, hit in zip(pos.take_profit_levels, pos.tp_hit, strict=True):
+                if hit:
+                    alerts[f"{pos.position_id}:take_profit:{level}"] = (
+                        f"{price}: take-profit ¥{level:,.0f} reached"
+                    )
+        return alerts
+
+    @_atomic_mutation
+    def claim_alert_events(
+        self, keys: Iterable[str], channels: tuple[str, ...] = _ALERT_CHANNELS
+    ) -> dict[str, list[str]]:
+        """Atomically claim, per channel, the events it has not delivered yet."""
+
         now = time.time()
-        claims: dict[str, str] = {}
-        for channel in selected:
-            entry = channel_state.get(channel)
-            if isinstance(entry, dict) and entry.get("status") == "delivered":
-                continue
-            if isinstance(entry, dict) and entry.get("status") == "pending":
-                claimed_at = entry.get("claimed_at")
-                if (
-                    isinstance(claimed_at, (int, float))
-                    and not isinstance(claimed_at, bool)
-                    and now - float(claimed_at) < _ALERT_CLAIM_TTL_SECONDS
-                ):
+        claims: dict[str, list[str]] = {}
+        for channel in channels:
+            entries = self.alert_delivery_state.setdefault(channel, {})
+            for key in keys:
+                entry = entries.get(key, {})
+                claimed_at = float(entry.get("claimed_at", 0))
+                if entry.get("status") == "delivered" or now - claimed_at < _ALERT_CLAIM_TTL_SECONDS:
                     continue
-            channel_state[channel] = {"status": "pending", "claimed_at": now}
-            claims[channel] = signature
-        if claims:
-            self._save()
+                entries[key] = {"status": "pending", "claimed_at": now}
+                claims.setdefault(channel, []).append(key)
         return claims
 
-    def claim_alert_events(
-        self,
-        events: dict[str, object],
-        channels: tuple[str, ...] = _ALERT_CHANNELS,
-    ) -> dict[str, str]:
-        """Atomically claim delivery for each configured channel."""
+    @_atomic_mutation
+    def record_alert_delivery(self, channel: str, keys: list[str], *, delivered: bool) -> None:
+        """Record the result for claimed events; failed ones may be claimed again."""
+
+        entries = self.alert_delivery_state.setdefault(channel, {})
+        for key in keys:
+            if delivered:
+                entries[key] = {"status": "delivered"}
+            else:
+                entries.pop(key, None)
+
+    def update_prices(self) -> list[str]:
+        """Refresh prices without holding the portfolio write lock on I/O.
+
+        Returns:
+            Tickers that kept their previous price because no quote arrived.
+        """
 
         if self._transaction_active:
-            return self._claim_alert_events_unlocked(events, channels)
-        with self.transaction() as locked:
-            return locked._claim_alert_events_unlocked(events, channels)
-
-    def _record_alert_delivery_unlocked(
-        self,
-        signature: str,
-        channel: str,
-        delivered: bool,
-    ) -> bool:
-        if channel not in _ALERT_CHANNELS:
-            return False
-        if self.alert_delivery_state.get("signature") != signature:
-            return False
-        channel_state = self.alert_delivery_state.get("channels")
-        if not isinstance(channel_state, dict) or channel not in channel_state:
-            return False
-        if delivered:
-            channel_state[channel] = {"status": "delivered"}
-        else:
-            channel_state.pop(channel, None)
-        self._save()
-        return True
-
-    def record_alert_delivery(
-        self,
-        signature: str,
-        channel: str,
-        *,
-        delivered: bool,
-    ) -> bool:
-        """Record a channel result, allowing failed channels to retry."""
-
-        if self._transaction_active:
-            return self._record_alert_delivery_unlocked(signature, channel, delivered)
-        with self.transaction() as locked:
-            return locked._record_alert_delivery_unlocked(signature, channel, delivered)
-
-    def new_alert_events(
-        self, events: dict[str, object], *, mark: bool = True
-    ) -> dict[str, object]:
-        """Backward-compatible all-channel event deduplication helper."""
-
-        signature = self._alert_signature(events)
-        if signature == self.last_alert_signature:
-            return {}
-        if mark:
-            self.alert_delivery_state = {
-                "signature": signature,
-                "channels": {
-                    channel: {"status": "delivered"} for channel in _ALERT_CHANNELS
-                },
-            }
-            self.last_alert_signature = signature
-            self._save()
-        return events
-
-    def update_prices(self) -> None:
-        """Refresh prices without holding the portfolio write lock on I/O."""
-
-        if self._transaction_active:
-            self._update_prices_locked()
-            return
+            raise RuntimeError("update_prices must run outside a transaction")
 
         with self.transaction() as snapshot:
             tickers = list(snapshot.positions)
         if not tickers:
-            return
+            return []
 
         from concurrent.futures import ThreadPoolExecutor
 
@@ -1138,32 +1050,7 @@ class PortfolioTracker:
                 position = locked.positions.get(ticker)
                 if position is not None:
                     position.update_price(price)
-
-    def _update_prices_locked(self) -> None:
-        """Compatibility path for callers already inside a transaction."""
-
-        items = list(self.positions.items())
-        if not items:
-            return
-        from concurrent.futures import ThreadPoolExecutor
-
-        import yfinance as yf
-
-        def update_one(ticker: str, position) -> None:
-            try:
-                normalized = self.loader.normalize_ticker(ticker)
-                price = self._fetch_latest_price(yf.Ticker(normalized))
-                if price is not None and price > 0:
-                    position.update_price(float(price))
-            except ProviderBusyError:
-                raise
-            except Exception:
-                logger.exception("Failed to update price for %s", ticker)
-
-        with ThreadPoolExecutor(max_workers=min(len(items), 8)) as pool:
-            futures = [pool.submit(update_one, ticker, position) for ticker, position in items]
-            for future in futures:
-                future.result()
+        return [ticker for ticker in tickers if ticker not in updates]
 
     @staticmethod
     def _fetch_latest_price(t) -> float | None:
@@ -1173,13 +1060,17 @@ class PortfolioTracker:
 
     @staticmethod
     def _fetch_latest_price_unlocked(t) -> float | None:
-        """Try multiple price sources. Returns None if all fail."""
+        """Try the live price sources. Returns None if all fail.
+
+        Yesterday's close is not a fallback: stops would be tested against it
+        as if it were today's price.
+        """
         try:
             fi = t.fast_info
             if hasattr(fi, "get"):
-                price = fi.get("lastPrice") or fi.get("previousClose")
+                price = fi.get("lastPrice")
             else:
-                price = getattr(fi, "last_price", None) or getattr(fi, "previous_close", None)
+                price = getattr(fi, "last_price", None)
             if price:
                 return float(price)
         except Exception:
@@ -1188,7 +1079,7 @@ class PortfolioTracker:
         try:
             info = t.info
             if info:
-                for key in ("currentPrice", "regularMarketPrice", "previousClose"):
+                for key in ("currentPrice", "regularMarketPrice"):
                     val = info.get(key)
                     if val:
                         return float(val)
@@ -1284,6 +1175,12 @@ class PortfolioTracker:
         events["stop_losses"] = self.check_stop_losses()
         events["trailing_stops"] = [t for t, _ in self.check_trailing_stops()]
         events["take_profits"] = self.check_take_profits()
+        # Forget cleared events, so the same stop alerts again if it recurs
+        active = self.active_alerts()
+        self.alert_delivery_state = {
+            channel: {key: entry for key, entry in entries.items() if key in active}
+            for channel, entries in self.alert_delivery_state.items()
+        }
         return events
 
     # --- Analytics ---

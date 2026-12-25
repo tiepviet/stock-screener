@@ -309,15 +309,13 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         if declared_size is not None and total != declared_size:
             return body_error(400, "Request body length does not match Content-Length")
 
-        index = 0
+        replay = iter(messages)
+        server_receive = request._receive
 
         async def replay_receive():
-            nonlocal index
-            if index < len(messages):
-                message = messages[index]
-                index += 1
-                return message
-            return {"type": "http.request", "body": b"", "more_body": False}
+            # After the body only the server knows when the client disconnects;
+            # responses that stream files wait for exactly that message.
+            return next(replay, None) or await server_receive()
 
         request._receive = replay_receive
 

@@ -201,7 +201,7 @@ def test_alert_scan_rechecks_capability_after_provider_work(
             auth.set_alert_capability(user.id, False)
             return {}
 
-        def deliver_results(self, results, stop_event=None, can_deliver=None) -> bool:
+        def deliver_results(self, results, stop_event=None, can_deliver=None, new_only=False) -> bool:
             delivered.append("sent")
             return True
 

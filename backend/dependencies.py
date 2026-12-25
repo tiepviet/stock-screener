@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+from collections import Counter
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 
 from fastapi import Depends, HTTPException, Request, status
@@ -83,6 +85,38 @@ def get_current_user(
     return _decode_user(credentials)
 
 
+# Scans hold a worker thread while they wait for market data. Without a ceiling
+# a few accounts could occupy every thread and block login and health checks.
+MAX_SCANS = 6
+MAX_SCANS_PER_USER = 2
+_active_scans: Counter[int] = Counter()
+
+
+async def scan_user(user: CurrentUser = Depends(get_current_user)) -> AsyncIterator[CurrentUser]:
+    """The current user, holding one scan slot until the request ends.
+
+    Runs on the event loop with no await between check and update, so it needs
+    no lock.
+    """
+
+    if (
+        _active_scans[user.id] >= MAX_SCANS_PER_USER
+        or _active_scans.total() >= MAX_SCANS
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Other scans are still running; try again in a moment",
+            headers={"Retry-After": "5"},
+        )
+    _active_scans[user.id] += 1
+    try:
+        yield user
+    finally:
+        _active_scans[user.id] -= 1
+        if not _active_scans[user.id]:
+            del _active_scans[user.id]
+
+
 def get_optional_user(
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
 ) -> CurrentUser | None:
@@ -99,4 +133,4 @@ def client_ip(request: Request) -> str:
     return resolve_client_ip(request)
 
 
-__all__ = ["CurrentUser", "client_ip", "get_current_user", "get_optional_user"]
+__all__ = ["CurrentUser", "client_ip", "get_current_user", "get_optional_user", "scan_user"]

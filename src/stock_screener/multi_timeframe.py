@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from typing import Literal
 
 import pandas as pd
 
@@ -20,9 +21,13 @@ from .technical_engine import (
     SignalType,
     TechnicalEngine,
     VolumeBreakoutStrategy,
+    scan_strategies,
 )
 
 logger = logging.getLogger(__name__)
+
+WeeklyTrend = Literal["bullish", "bearish", "unknown"]
+_AGREES = {SignalType.BUY: "bullish", SignalType.SELL: "bearish"}
 
 
 @dataclass
@@ -35,7 +40,8 @@ class ConfirmedSignal:
     entry_price: float
     stop_loss: float | None
     daily_signal: Signal
-    weekly_confirmed: bool
+    weekly_trend: WeeklyTrend  # as known on the signal date
+    weekly_confirmed: bool  # the weekly trend agrees with the signal direction
     confidence: float  # 0.0 to 1.0
 
     def __str__(self) -> str:
@@ -78,6 +84,7 @@ class MultiTimeframeConfirmer:
             PullbackMAStrategy(),
         ]
         self.min_confidence = min_confidence
+        self.scan_errors: dict[str, str] = {}
 
     def confirm(
         self,
@@ -98,25 +105,20 @@ class MultiTimeframeConfirmer:
         confirmed: list[ConfirmedSignal] = []
 
         # Generate daily signals
-        daily_signals: list[Signal] = []
-        for strat in self.strategies:
-            daily_signals.extend(strat.generate_signals(daily_df, ticker))
+        daily_signals = scan_strategies(daily_df, ticker, self.strategies)
 
         if not daily_signals:
             return confirmed
-
-        # Get latest weekly trend indicators
-        weekly_trend_up = self._check_weekly_trend(weekly_df)
 
         for sig in daily_signals:
             confidence = 0.5  # base confidence (daily only)
 
             # Weekly trend confirmation: +0.3 — only when the weekly trend
-            # AGREES with the signal direction (a bullish weekly must not
-            # boost a SELL signal; contradictory = no boost).
-            if (weekly_trend_up and sig.signal_type == SignalType.BUY) or (
-                not weekly_trend_up and sig.signal_type == SignalType.SELL
-            ):
+            # AGREES with the signal direction. An unknown trend agrees with
+            # nothing.
+            weekly_trend = self._weekly_trend(weekly_df, sig.date)
+            weekly_confirmed = weekly_trend == _AGREES.get(sig.signal_type)
+            if weekly_confirmed:
                 confidence += 0.3
 
             # Check if daily trend also aligns: +0.2 (BUY only — see above)
@@ -133,7 +135,8 @@ class MultiTimeframeConfirmer:
                         entry_price=sig.price,
                         stop_loss=sig.stop_loss,
                         daily_signal=sig,
-                        weekly_confirmed=weekly_trend_up,
+                        weekly_trend=weekly_trend,
+                        weekly_confirmed=weekly_confirmed,
                         confidence=round(confidence, 2),
                     )
                 )
@@ -163,6 +166,7 @@ class MultiTimeframeConfirmer:
         weekly_start = jst_now() - timedelta(days=lookback_days * 2)
 
         all_confirmed: list[ConfirmedSignal] = []
+        self.scan_errors = {}
 
         for ticker in tickers:
             try:
@@ -182,22 +186,28 @@ class MultiTimeframeConfirmer:
                 all_confirmed.extend(confirmed)
 
             except Exception:
+                self.scan_errors[ticker] = "data unavailable"
                 logger.exception("Multi-timeframe scan failed for %s", ticker)
 
-        return sorted(all_confirmed, key=lambda c: c.confidence, reverse=True)
+        return sorted(all_confirmed, key=lambda c: (c.confidence, c.daily_signal.date), reverse=True)
 
-    def _check_weekly_trend(self, weekly_df: pd.DataFrame) -> bool:
-        """Check if weekly trend is bullish (latest close > SMA_20)."""
-        if weekly_df.empty:
-            return False
-        if "SMA_20" not in weekly_df.columns:
-            return False
-        # float(NaN) raises — check before converting
-        last_close = weekly_df["Close"].iloc[-1]
-        last_sma20 = weekly_df["SMA_20"].iloc[-1]
-        if pd.isna(last_close) or pd.isna(last_sma20):
-            return False
-        return float(last_close) > float(last_sma20)
+    @staticmethod
+    def _weekly_trend(weekly_df: pd.DataFrame, as_of) -> WeeklyTrend:
+        """Weekly close vs SMA_20, using only weeks finished by ``as_of``.
+
+        The provider labels a week by its Monday, so the bar is final on the
+        Friday four days later. Reading an unfinished or later week would score
+        past signals with information nobody had.
+        """
+        if weekly_df.empty or "SMA_20" not in weekly_df.columns:
+            return "unknown"
+        finished = weekly_df[weekly_df.index + pd.Timedelta(days=4) <= pd.Timestamp(as_of)]
+        if finished.empty:
+            return "unknown"
+        close, sma20 = finished["Close"].iloc[-1], finished["SMA_20"].iloc[-1]
+        if pd.isna(close) or pd.isna(sma20):
+            return "unknown"
+        return "bullish" if close > sma20 else "bearish"
 
     def _check_daily_trend(self, daily_df: pd.DataFrame, signal_date) -> bool:
         """Check if daily trend is bullish at signal date (close > SMA_50).

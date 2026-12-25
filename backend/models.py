@@ -644,6 +644,8 @@ class PortfolioAddRequest(APIModel):
     def stop_below_entry(self) -> PortfolioAddRequest:
         if self.stop_loss >= self.entry_price:
             raise ValueError("stop_loss must be below entry_price")
+        if any(level <= self.entry_price for level in self.take_profit_levels):
+            raise ValueError("take-profit levels must be above entry_price")
         return self
 
 

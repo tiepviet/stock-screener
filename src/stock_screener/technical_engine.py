@@ -17,6 +17,8 @@ from enum import Enum
 import pandas as pd
 import pandas_ta_classic as ta
 
+from .data_loader import finished_bars
+
 logger = logging.getLogger(__name__)
 
 
@@ -41,6 +43,7 @@ class Signal:
     price: float
     stop_loss: float | None = None
     metadata: dict = field(default_factory=dict)
+    is_latest: bool = False  # fired on the last finished session, so still actionable
 
     def __str__(self) -> str:
         sl = f" SL={self.stop_loss:.2f}" if self.stop_loss else ""
@@ -175,6 +178,17 @@ class BaseStrategy(ABC):
             List of Signal objects (may be empty).
         """
         ...
+
+
+def scan_strategies(
+    df: pd.DataFrame, ticker: str, strategies: list[BaseStrategy]
+) -> list[Signal]:
+    """Run strategies on enriched daily bars and flag the actionable signals."""
+    df = finished_bars(df)
+    signals = [sig for strategy in strategies for sig in strategy.generate_signals(df, ticker)]
+    for sig in signals:
+        sig.is_latest = pd.Timestamp(sig.date) == df.index[-1]
+    return signals
 
 
 class VolumeBreakoutStrategy(BaseStrategy):

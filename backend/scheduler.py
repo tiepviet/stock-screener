@@ -200,6 +200,7 @@ def run_due_auto_scans(
                 results,
                 stop_event=stop_event,
                 can_deliver=lambda: _can_send_alerts(user_id),
+                new_only=True,
             )
             started += 1
         except Exception:

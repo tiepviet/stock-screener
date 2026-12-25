@@ -287,28 +287,24 @@ def test_alert_claims_are_per_channel_and_retry_failed_channels(
 ) -> None:
     monkeypatch.setattr(portfolio, "PORTFOLIO_FILE", tmp_path / "portfolio.json")
     tracker = portfolio.PortfolioTracker(user_id=23)
-    events = {"stop_losses": ["7203"], "trailing_stops": [], "take_profits": {}}
-    claims = tracker.claim_alert_events(events, ("telegram", "slack"))
-    assert set(claims) == {"telegram", "slack"}
-    signature = claims["telegram"]
-    tracker.record_alert_delivery(signature, "telegram", delivered=True)
-    tracker.record_alert_delivery(signature, "slack", delivered=False)
-    assert tracker.claim_alert_events(events, ("telegram", "slack")) == {
-        "slack": signature
-    }
-    tracker.record_alert_delivery(signature, "slack", delivered=True)
-    assert tracker.claim_alert_events(events, ("telegram", "slack")) == {}
+    keys = ["p1:stop_loss"]
+    channels = ("telegram", "slack")
+    assert tracker.claim_alert_events(keys, channels) == {"telegram": keys, "slack": keys}
+    tracker.record_alert_delivery("telegram", keys, delivered=True)
+    tracker.record_alert_delivery("slack", keys, delivered=False)
+    assert tracker.claim_alert_events(keys, channels) == {"slack": keys}
+    tracker.record_alert_delivery("slack", keys, delivered=True)
+    assert tracker.claim_alert_events(keys, channels) == {}
 
 
 def test_alert_claim_is_atomic_across_tracker_instances(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(portfolio, "PORTFOLIO_FILE", tmp_path / "portfolio.json")
-    events = {"stop_losses": ["7203"], "trailing_stops": [], "take_profits": {}}
 
-    def claim() -> dict[str, str]:
+    def claim() -> dict[str, list[str]]:
         return portfolio.PortfolioTracker(user_id=24).claim_alert_events(
-            events, ("telegram", "slack")
+            ["p1:stop_loss"], ("telegram", "slack")
         )
 
     with ThreadPoolExecutor(max_workers=2) as executor:
@@ -355,3 +351,17 @@ def test_rate_policy_is_shared_across_provider_paths(
     assert first.status_code in {401, 404}
     assert second.status_code == 429
     assert "retry-after" in {key.lower() for key in second.headers}
+
+
+def test_static_files_arrive_complete_through_the_security_middleware(tmp_path: Path) -> None:
+    from fastapi import FastAPI
+    from fastapi.staticfiles import StaticFiles
+
+    from backend.security import SecurityHeadersMiddleware
+
+    (tmp_path / "app.js").write_bytes(b"x" * 200_000)
+    app = FastAPI()
+    app.add_middleware(SecurityHeadersMiddleware)
+    app.mount("/assets", StaticFiles(directory=tmp_path))
+    with TestClient(app) as client:
+        assert len(client.get("/assets/app.js").content) == 200_000

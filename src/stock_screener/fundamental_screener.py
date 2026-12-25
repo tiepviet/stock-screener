@@ -94,6 +94,7 @@ class FundamentalScreener:
             loader: Data loader instance. Defaults to YFinanceDataLoader.
         """
         self.loader = loader or YFinanceDataLoader()
+        self.last_errors: dict[str, str] = {}
 
     def screen(
         self,

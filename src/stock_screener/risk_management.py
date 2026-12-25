@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from datetime import datetime
 
 import pandas as pd
 
@@ -34,6 +35,7 @@ class PositionPlan:
     risk_amount: float
     risk_pct: float
     strategy: str
+    signal_date: datetime | None = None
 
     def __str__(self) -> str:
         return (
@@ -47,9 +49,9 @@ class RiskManager:
     """Calculate position sizes and enforce stop-loss rules.
 
     Rules:
-      - Risk exactly 1% of total capital per trade.
+      - Risk at most 1% of total capital per trade.
       - Stop-loss is the tighter of: ATR-based SL or 7% hard cap.
-      - Minimum 1 share (no fractional shares for TSE).
+      - Whole shares only; 0 shares when one would break either limit.
     """
 
     def __init__(
@@ -117,23 +119,16 @@ class RiskManager:
                 risk_amount=0.0,
                 risk_pct=0.0,
                 strategy=signal.strategy,
+                signal_date=signal.date,
             )
-        else:
-            shares = max(1, int(risk_amount / risk_per_share))
 
+        # Both are ceilings: a tight ATR stop must never lever the account, and
+        # one expensive share must not slip past the risk budget.
+        shares = min(int(risk_amount / risk_per_share), int(self.total_capital / entry))
+        if shares == 0:
+            logger.info("%s: one share exceeds the risk or capital limit.", signal.ticker)
         position_value = shares * entry
-        if position_value > self.total_capital:
-            # Cap at full capital — a tight ATR stop must never lever the
-            # account several times over on a single position.
-            shares = max(1, int(self.total_capital / entry))
-            position_value = shares * entry
-            actual_risk = shares * risk_per_share
-            logger.warning(
-                "%s: position capped at full capital (%d shares, ¥%.0f).",
-                signal.ticker, shares, position_value,
-            )
-        else:
-            actual_risk = shares * risk_per_share
+        actual_risk = shares * risk_per_share
         risk_pct = actual_risk / self.total_capital if self.total_capital > 0 else 0
 
         plan = PositionPlan(
@@ -145,6 +140,7 @@ class RiskManager:
             risk_amount=round(actual_risk, 2),
             risk_pct=round(risk_pct, 4),
             strategy=signal.strategy,
+            signal_date=signal.date,
         )
         logger.info("Position: %s", plan)
         return plan
